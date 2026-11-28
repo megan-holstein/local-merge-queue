@@ -20,7 +20,7 @@
 # beside this file's repository, with the tool's default configuration and state folders.
 #
 # SwiftBar starts plugins with a bare environment. To give the item a variable (LOCAL_MERGE_QUEUE_BIN,
-# LOCAL_MERGE_QUEUE_CONFIG, LOCAL_MERGE_QUEUE_STATE), put VAR=value lines in
+# LOCAL_MERGE_QUEUE_CONFIG, LOCAL_MERGE_QUEUE_STATE), put VAR=value lines (shell syntax: quote a value with a space) in
 # ${XDG_CONFIG_HOME:-~/.config}/local-merge-queue/menubar.env, which this script reads if it exists.
 
 envfile="${XDG_CONFIG_HOME:-$HOME/.config}/local-merge-queue/menubar.env"
