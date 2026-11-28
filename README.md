@@ -204,6 +204,7 @@ landing it silently and treating its presence as an alarm.
 
 ```sh
 local-merge-queue status                        # the whole queue, with each entry's delta
+local-merge-queue status --json                 # the same as data, for programs (see below)
 local-merge-queue approve <branch> [<branch>…]    # the word
 local-merge-queue approve --all --repo mysite
 local-merge-queue unapprove <branch> [<branch>…]  # take the word back; the entry keeps its place
@@ -216,6 +217,31 @@ local-merge-queue dequeue <branch>                 # take it back out; the branc
 ```
 
 **A branch name belongs to its repo.** Two repos can each queue a branch with the same name. `order`, `dequeue`, `approve` and `unapprove` take `--repo <repo>`, or use the repo of the worktree they run in; given a name two repos share and neither, they refuse and ask for `--repo` rather than guess, because a guess can move, approve or dequeue another session's entry.
+
+## The queue in the menu bar
+
+`local-merge-queue menubar install` puts a small item in the macOS menu bar, drawn by [SwiftBar](https://github.com/swiftbar/SwiftBar), that shows what is in the queue. It only shows: no line of it approves, lands, reorders or dequeues anything, and the only actions are opening an entry's pull request in the browser and refreshing the item.
+
+- **The menu bar title** is one SF Symbol and the number of entries waiting across every repository. The tray alone means the queue is empty. A red warning triangle means at least one entry is stalled; a blue merge symbol means a landing run is in progress (a stall shows first when both are true).
+- **The dropdown** has one section for each repository that has entries or a run. The landing run comes first (`Landing docs-fix, 4 min`), then the entries in queue order, one line each: position, branch, state in words (`waiting for approval`, `approved`, `stalled`, `landing`) and lanes. A stalled entry's reason is on the line below it. Hovering an entry shows its note and how far ahead of and behind `main` it is, and clicking it opens its pull request. The last line is `Refresh`.
+- **A tool that is missing or answers with an error** gives one plain line instead (`The merge queue could not be read: …`). Text from the queue is cleaned before it is drawn: no path under the home folder, no environment variable's value and no token reaches the menu.
+
+It needs SwiftBar and Node. SwiftBar runs the plugin every 30 seconds and again each time the menu opens, so the item is at most half a minute behind the queue and always current when you look.
+
+```sh
+local-merge-queue menubar install      # link menubar/merge-queue.30s.sh into SwiftBar's plugin folder
+local-merge-queue menubar uninstall    # remove that link, by its exact path
+```
+
+`install` reads the plugin folder from SwiftBar's own setting (`defaults read com.ameba.SwiftBar PluginDirectory`), writes nothing to SwiftBar's settings, and refuses in one line when SwiftBar is not installed or has no plugin folder. The plugin is linked, not copied, so it stays the file in this repository and a `git pull` updates it; run `install` again from the checkout you keep if the link points at a checkout that has moved. SwiftBar reads one plugin folder, and you may have chosen a folder that is another tool's `plugins/` directory inside its own git repository. When the folder is inside a git repository, `install` adds the link's exact name (`/plugins/merge-queue.30s.sh`, for example) to that repository's local exclude file, `.git/info/exclude`, never to its tracked `.gitignore`, so the link is no change there, and `uninstall` takes the line out again.
+
+The plugin runs `local-merge-queue` from the PATH (set `LOCAL_MERGE_QUEUE_BIN` to name another command, such as a shim that pins `LOCAL_MERGE_QUEUE_CONFIG` and `LOCAL_MERGE_QUEUE_STATE`), and falls back to the `local-merge-queue.mjs` beside the plugin with the default configuration and state folders.
+
+### `status --json`
+
+`local-merge-queue status --json [repo]` prints the queue as one JSON object: a `version`, a `summary` (entries by state, and the number of landing runs), and a `repos` array. Each repository has its `run` (`null`, or `{state, pid, since, ageSeconds, branches}` while a landing run holds the repository's lock, `state` being `running` or `gate-outliving` when the run died and its gate still runs), its `entries` and its `knownRed` list. Each entry has `position`, `branch`, `state` (`enqueued`, `approved`, `stalled` or `landing`), `stallReason`, `lanes`, `note`, `after`, `pr` (`number` and `url`; the number is recorded when the branch is enqueued, and an entry from before that carries a link that searches for the branch's pull request), and `ahead` and `behind` counts against `main`.
+
+It reads state and nothing else. It takes no lock (the queue file is replaced atomically, so a reader never meets half of it), asks GitHub nothing, and starts one local `git rev-list --left-right --count` for each entry, which reads refs and the commit graph and takes no lock: about a tenth of a second for ten entries on a laptop. Each call is ended after three seconds and none starts after six, so the answer comes within seconds whatever a checkout does, and the counts it could not read are `null`. It never fails its caller: on any error (no configuration, an unreadable queue file) it prints `{"version": 1, "error": "…"}` and exits 0. A landing run records the entry it is landing in its lock's owner record, which is where `run.branches` comes from.
 
 ## A branch that already contains `main` is not rebased
 
