@@ -132,6 +132,8 @@ export function runAndRender (command, { timeoutMs = 10000, home = os.homedir() 
   if (r.error) return problem('The merge queue did not answer in time')
   let data = null
   try { data = JSON.parse(r.stdout) } catch { /* drawn as unreadable */ }
+  // A tool from before `status --json` prints its plain listing and ignores the flag.
+  if (!data && r.status === 0 && String(r.stdout).trim()) return problem('This local-merge-queue is too old for the menu bar item: it has no status --json')
   return render(data, { home })
 }
 

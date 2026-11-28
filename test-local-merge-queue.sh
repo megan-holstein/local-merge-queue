@@ -3237,7 +3237,7 @@ check "a stalled entry: the warning symbol in red, and the reason on its own lin
 out=$($RENDER < "$ROOT/mbfix-landing.json")
 check "a run in progress: the merge symbol, the count of the rest, the run first"   '[[ "$(echo "$out" | sed -n 1p)" == "1 | sfimage=arrow.triangle.merge sfcolor=#3E8EF7" && "$(echo "$out" | sed -n 4p)" == "Landing docs-fix, 4 min | "* ]]'
 check "…the entry being landed says so"                                             '[[ "$out" == *"1. docs-fix  ·  landing  ·  docs | "* ]]'
-check "no line acts on the queue: no bash, terminal or params action anywhere"      '! cat "$ROOT"/mbfix-*.json | $RENDER >/dev/null; for f in empty waiting stalled landing; do $RENDER < "$ROOT/mbfix-$f.json"; done | grep -Eq "(bash|terminal|params|shortcut)="'
+check "no line acts on the queue: no bash, terminal or params action anywhere"      '! { for f in empty waiting stalled landing; do $RENDER < "$ROOT/mbfix-$f.json"; done | grep -Eq "(bash|terminal|params|shortcut)="; }'
 # Text that came from the queue is cleaned: a pipe would start a parameter, a path under the home folder, an environment value and a token must not appear.
 mbfix hostile '{"version":1,"repos":[{"repo":"acme-site","mainBranch":"main","run":null,"entries":[
  {"position":1,"branch":"docs-fix","state":"stalled","stallReason":"cannot read /Users/someone/private/repo/file.txt with GH_TOKEN=ghp_abcdefghijklmnop12345 | and more","lanes":[],"note":"see ~/Documents/secret.md and /home/other/x | y","pr":{"url":"https://github.com/acme/site/pull/7"}}]}]}'
@@ -3271,6 +3271,13 @@ check "a tool that hangs is ended, and the item says it did not answer"         
 mkdir -p "$ROOT/mb-lonely"; cp "$HERE/menubar/merge-queue.30s.sh" "$HERE/menubar/render.mjs" "$ROOT/mb-lonely/"
 out=$(HOME="$ROOT/mb-nohome" PATH=/usr/bin:/bin "$ROOT/mb-lonely/merge-queue.30s.sh" 2>&1)
 check "with no tool anywhere: one plain line saying it is not installed"               '[[ "$out" == *"local-merge-queue is not installed, or not on the PATH"* ]]'
+mkdir -p "$ROOT/mb-envhome/.config/local-merge-queue"
+echo "LOCAL_MERGE_QUEUE_BIN=$ROOT/mb-tool" > "$ROOT/mb-envhome/.config/local-merge-queue/menubar.env"
+out=$(env -i HOME="$ROOT/mb-envhome" PATH=/usr/bin:/bin "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+check "SwiftBar's bare environment: the item reads its variables from menubar.env"      '[[ "$(echo "$out" | sed -n 1p)" == "3 | sfimage=exclamationmark.triangle.fill"* ]]'
+printf '#!/bin/sh\necho "the queue is empty"\n' > "$ROOT/mb-old-tool"; chmod +x "$ROOT/mb-old-tool"
+out=$(LOCAL_MERGE_QUEUE_BIN="$ROOT/mb-old-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+check "a tool from before status --json: one plain line saying it is too old"           '[[ "$out" == *"too old for the menu bar item"* ]]'
 check "the plugin is executable and carries SwiftBar's metadata"                       '[[ -x "$HERE/menubar/merge-queue.30s.sh" ]] && grep -q "<xbar.title>" "$HERE/menubar/merge-queue.30s.sh" && grep -q "swiftbar.refreshOnOpen" "$HERE/menubar/merge-queue.30s.sh"'
 
 echo

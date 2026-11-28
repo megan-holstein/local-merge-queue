@@ -14,9 +14,17 @@
 # folder. SwiftBar runs it every 30 seconds, and again each time the menu opens.
 #
 # It calls `local-merge-queue status --json` and hands the answer to render.mjs, which draws it.
-# The tool is found, in order, as: $LOCAL_MERGE_QUEUE_BIN, `local-merge-queue` on the PATH (a shim
-# that pins a configuration and a state folder keeps working), and the local-merge-queue.mjs beside
-# this file's repository, with the tool's default configuration and state folders.
+# The tool is found, in order, as: $LOCAL_MERGE_QUEUE_BIN (a command; it may be a command and its
+# first argument, such as `node /path/to/local-merge-queue.mjs`), `local-merge-queue` on the PATH
+# (a shim that pins a configuration and a state folder keeps working), and the local-merge-queue.mjs
+# beside this file's repository, with the tool's default configuration and state folders.
+#
+# SwiftBar starts plugins with a bare environment. To give the item a variable (LOCAL_MERGE_QUEUE_BIN,
+# LOCAL_MERGE_QUEUE_CONFIG, LOCAL_MERGE_QUEUE_STATE), put VAR=value lines in
+# ${XDG_CONFIG_HOME:-~/.config}/local-merge-queue/menubar.env, which this script reads if it exists.
+
+envfile="${XDG_CONFIG_HOME:-$HOME/.config}/local-merge-queue/menubar.env"
+if [ -f "$envfile" ]; then set -a; . "$envfile"; set +a; fi
 
 export PATH="$HOME/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
@@ -31,7 +39,7 @@ here="$(cd "$(dirname "$self")" && pwd -P)"
 command -v node >/dev/null 2>&1 || { printf '| sfimage=exclamationmark.circle\n---\nNode.js is not installed, so the merge queue item cannot draw | symbolize=false\n'; exit 0; }
 
 if [ -n "$LOCAL_MERGE_QUEUE_BIN" ]; then
-  tool=("$LOCAL_MERGE_QUEUE_BIN")
+  read -r -a tool <<<"$LOCAL_MERGE_QUEUE_BIN"
 elif command -v local-merge-queue >/dev/null 2>&1; then
   tool=(local-merge-queue)
 elif [ -f "$here/../local-merge-queue.mjs" ]; then
