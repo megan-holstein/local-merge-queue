@@ -3092,6 +3092,261 @@ out=$($LOCAL_MERGE_QUEUE land c20 2>&1); rc=$?
 check "an old record beside a current one is removed, and the current one decides" '[[ $rc == 0 && ! -e "$LOCAL_MERGE_QUEUE_STATE/batch/c20.json" && "$out" != *"lockfiles differ"* ]]'
 # ROUND5-END
 
+# MENUBAR-BEGIN
+echo
+echo "════ menu bar: status --json, the SwiftBar item, menubar install ══════"
+# `status --json` is the queue as data; menubar/ draws it in SwiftBar; `menubar install` links the
+# plugin in. Every name below is made up, and each block runs against a state folder and a
+# configuration of its own.
+MB_SAVED_PATH="$PATH"
+mkdir -p "$ROOT/mb-bin"
+cat > "$ROOT/mb-bin/gh" <<'STUB'
+#!/bin/bash
+[[ "$1 $2" == "pr list" ]] && { echo '[{"number":77,"state":"OPEN","isDraft":true}]'; exit 0; }
+exit 1
+STUB
+chmod +x "$ROOT/mb-bin/gh"
+export PATH="$ROOT/mb-bin:$PATH"
+# jq-less reading of a JSON answer: mbq '<js expression over j>' < answer
+mbq () { node -e "const j=JSON.parse(require('fs').readFileSync(0,'utf8')); const v=($1); console.log(typeof v==='object'&&v!==null?JSON.stringify(v):String(v))"; }
+export LOCAL_MERGE_QUEUE_TODAY=2026-11-20
+
+r3_init mb
+r3_config mb "\"githubRepo\": \"acme/widgets\", \"lanes\": { \"a\": { \"paths\": [\"a/\"], \"gate\": [\"$(r3_gate_step mb a)\"] }, \"rest\": { \"paths\": \"*\", \"gate\": [\"$(r3_gate_step mb rest)\"] } }, \"knownRed\": [{\"suite\": \"test/flaky.test.mjs\", \"issue\": \"acme/widgets#12\", \"expires\": \"2026-11-25\"}]"
+
+echo
+echo "── menu bar · status --json: an empty queue, and what it leaves alone ─────"
+out=$($LOCAL_MERGE_QUEUE status --json 2>"$ROOT/mb-err"); rc=$?
+check "an empty queue answers with one JSON object, exit 0, nothing on stderr"  '[[ $rc == 0 && "$(echo "$out" | mbq "j.version")" == 1 && ! -s "$ROOT/mb-err" ]]'
+check "…every configured repository is listed, with no entries and no run"       '[[ "$(echo "$out" | mbq "j.repos.map(r=>r.repo+\":\"+r.entries.length+\":\"+r.run).join()")" == "mb:0:null" && "$(echo "$out" | mbq "j.summary.entries")" == 0 ]]'
+
+mb_branch () { r3_branch mb "$@"; }
+mb_branch docs-fix a/docs.txt=docs
+mb_branch api-retry a/api.txt=api other/api.txt=api
+mb_branch footer-copy b/footer.txt=footer
+r3_queue mb docs-fix api-retry footer-copy
+$LOCAL_MERGE_QUEUE unapprove docs-fix --repo mb >/dev/null 2>&1
+node -e '
+const fs=require("fs"), f=process.env.LOCAL_MERGE_QUEUE_STATE+"/queue.json", q=JSON.parse(fs.readFileSync(f))
+for (const e of q.entries) {
+  if (e.branch==="docs-fix") e.note="Fix the install steps | and a path /Users/someone/private/notes.md"
+  if (e.branch==="footer-copy") { e.status="stalled"; e.stallReason="gate failed after rebase in lane rest" }
+}
+fs.writeFileSync(f, JSON.stringify(q,null,2))'
+sum_before=$(cksum < "$LOCAL_MERGE_QUEUE_STATE/queue.json")
+out=$($LOCAL_MERGE_QUEUE status --json 2>"$ROOT/mb-err"); rc=$?
+sum_after=$(cksum < "$LOCAL_MERGE_QUEUE_STATE/queue.json")
+check "three entries: position, branch and state, in queue order"                '[[ $rc == 0 && "$(echo "$out" | mbq "j.repos[0].entries.map(e=>e.position+\":\"+e.branch+\":\"+e.state).join()")" == "1:docs-fix:enqueued,2:api-retry:approved,3:footer-copy:stalled" ]]'
+check "…the summary counts them by state"                                          '[[ "$(echo "$out" | mbq "JSON.stringify(j.summary)")" == *"\"entries\":3,\"enqueued\":1,\"approved\":1,\"stalled\":1,\"landing\":0,\"runs\":0"* ]]'
+check "…lanes, as the human listing shows them"                                    '[[ "$(echo "$out" | mbq "j.repos[0].entries.map(e=>e.lanes.join(\"+\")).join()")" == "a,a+rest,rest" ]]'
+check "…the note, and a stalled entry's reason"                                    '[[ "$(echo "$out" | mbq "j.repos[0].entries[0].note")" == "Fix the install steps | and a path /Users/someone/private/notes.md" && "$(echo "$out" | mbq "j.repos[0].entries[2].stallReason")" == "gate failed after rebase in lane rest" && "$(echo "$out" | mbq "j.repos[0].entries[0].stallReason")" == null ]]'
+check "…the pull request number enqueue recorded, and its link"                    '[[ "$(echo "$out" | mbq "j.repos[0].entries[1].pr.number")" == 77 && "$(echo "$out" | mbq "j.repos[0].entries[1].pr.url")" == "https://github.com/acme/widgets/pull/77" ]]'
+check "…commits ahead of and behind main"                                          '[[ "$(echo "$out" | mbq "j.repos[0].entries.map(e=>e.ahead+\"/\"+e.behind).join()")" == "1/0,1/0,1/0" ]]'
+check "…the known-red list, with its state"                                        '[[ "$(echo "$out" | mbq "j.repos[0].knownRed.map(k=>k.suite+\":\"+k.state+\":\"+k.days).join()")" == "test/flaky.test.mjs:active:5" ]]'
+check "…no landing run, no landing lock"                                           '[[ "$(echo "$out" | mbq "j.repos[0].run")" == null && ! -e "$LOCAL_MERGE_QUEUE_STATE/locks" ]]'
+check "it writes nothing: the queue file is byte for byte as it was, and no lock is left" '[[ "$sum_before" == "$sum_after" && ! -e "$LOCAL_MERGE_QUEUE_STATE/queue.lock" ]]'
+check "a repository named on the command line is the only one listed"              '[[ "$($LOCAL_MERGE_QUEUE status --json mb | mbq "j.repos.length")" == 1 && "$($LOCAL_MERGE_QUEUE status --json nope | mbq "j.error")" == *"nope"* ]]'
+check "enqueue records the pull request number in the entry"                       '[[ "$(node -e "const q=require(\"$LOCAL_MERGE_QUEUE_STATE/queue.json\");console.log(q.entries.map(e=>e.pr).join())")" == "77,77,77" ]]'
+
+# It takes no lock: a live process holding the queue lock does not hold the answer back.
+mkdir -p "$LOCAL_MERGE_QUEUE_STATE/queue.lock"
+echo "{\"pid\":$$,\"token\":\"mb-held\",\"since\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\"}" > "$LOCAL_MERGE_QUEUE_STATE/queue.lock/owner.json"
+SECONDS=0; out=$($LOCAL_MERGE_QUEUE status --json 2>&1); rc=$?
+check "it answers at once while another process holds the queue lock (it takes none)" '[[ $rc == 0 && $SECONDS -lt 5 && "$(echo "$out" | mbq "j.repos[0].entries.length")" == 3 ]]'
+rm -rf "$LOCAL_MERGE_QUEUE_STATE/queue.lock"
+
+# A checkout whose git is slow cannot hold it: each call is ended after three seconds, and none starts after six.
+mkdir -p "$ROOT/mb-slowgit"
+cat > "$ROOT/mb-slowgit/git" <<SH
+#!/bin/bash
+if [[ "\$1 \$2" == "rev-list --left-right" ]]; then exec sleep 30; fi
+exec $(command -v git) "\$@"
+SH
+chmod +x "$ROOT/mb-slowgit/git"
+SECONDS=0; out=$(PATH="$ROOT/mb-slowgit:$PATH" $LOCAL_MERGE_QUEUE status --json 2>&1); rc=$?
+check "slow git: the answer comes within ten seconds, the counts it could not read are null" '[[ $rc == 0 && $SECONDS -lt 10 && "$(echo "$out" | mbq "j.repos[0].entries.map(e=>e.ahead).join()")" == ",," && "$(echo "$out" | mbq "j.repos[0].entries.length")" == 3 ]]'
+
+echo
+echo "── menu bar · status --json never fails its caller ───────────────────────"
+cp "$LOCAL_MERGE_QUEUE_STATE/queue.json" "$ROOT/mb-queue.keep"
+echo '{ not json' > "$LOCAL_MERGE_QUEUE_STATE/queue.json"
+out=$($LOCAL_MERGE_QUEUE status --json 2>"$ROOT/mb-err"); rc=$?
+check "an unreadable queue file: an error field, exit 0, one JSON object"          '[[ $rc == 0 && "$(echo "$out" | mbq "j.error")" == *"cannot be read"* && ! -s "$ROOT/mb-err" ]]'
+cp "$ROOT/mb-queue.keep" "$LOCAL_MERGE_QUEUE_STATE/queue.json"; rm -f "$ROOT/mb-queue.keep"
+out=$(LOCAL_MERGE_QUEUE_CONFIG="$ROOT/no-such-config.json" $LOCAL_MERGE_QUEUE status --json 2>&1); rc=$?
+check "no configuration: an error field, exit 0"                                   '[[ $rc == 0 && "$(echo "$out" | mbq "j.error")" == *"no config"* ]]'
+echo '{ "repos": ' > "$ROOT/mb-bad.json"
+out=$(LOCAL_MERGE_QUEUE_CONFIG="$ROOT/mb-bad.json" $LOCAL_MERGE_QUEUE status --json 2>&1); rc=$?
+check "a configuration that is not JSON: an error field, exit 0"                   '[[ $rc == 0 && "$(echo "$out" | mbq "j.error")" == *"not valid JSON"* ]]'
+out=$($LOCAL_MERGE_QUEUE status 2>&1 >/dev/null); rc=$?
+check "the plain status is unchanged"                                              '[[ $rc == 0 ]] && $LOCAL_MERGE_QUEUE status 2>&1 | grep -q "docs-fix"'
+
+echo
+echo "── menu bar · status --json while a landing run holds the lock ───────────"
+r3_init mb2
+r3_config mb2 "\"gate\": [\"$(r3_gate_step mb2)\"], \"finalCheck\": \"true\""
+r3_branch mb2 docs-fix docs.txt=docs
+r3_branch mb2 api-retry api.txt=api
+r3_queue mb2 docs-fix api-retry
+r3_hold mb2; : > "$ROOT/mb2-gate.log"
+$LOCAL_MERGE_QUEUE land mb2 > "$ROOT/mb2-land.out" 2>&1 &
+BG=$!
+r3_wait "$ROOT/mb2-gate-started"
+SECONDS=0; out=$($LOCAL_MERGE_QUEUE status --json 2>&1); rc=$?
+check "status --json answers during the run, without waiting for it (exit 0)"      '[[ $rc == 0 && $SECONDS -lt 5 ]]'
+check "…the run: state running, the holder's pid, a start time and an age"         '[[ "$(echo "$out" | mbq "j.repos[0].run.state")" == running && "$(echo "$out" | mbq "j.repos[0].run.pid")" == "$BG" && "$(echo "$out" | mbq "Number.isFinite(Date.parse(j.repos[0].run.since))")" == true && "$(echo "$out" | mbq "j.repos[0].run.ageSeconds>=0")" == true ]]'
+check "…the entry being landed is named, and says landing"                         '[[ "$(echo "$out" | mbq "j.repos[0].run.branches.join()")" == docs-fix && "$(echo "$out" | mbq "j.repos[0].entries.map(e=>e.branch+\":\"+e.state).join()")" == "docs-fix:landing,api-retry:approved" && "$(echo "$out" | mbq "j.summary.runs+\"/\"+j.summary.landing")" == "1/1" ]]'
+check "the landing lock's owner record carries the branch, for status to read"      'grep -q "\"landing\":\"docs-fix\"" "$LOCAL_MERGE_QUEUE_STATE/locks/mb2/owner.json"'
+touch "$ROOT/mb2-release"; wait $BG
+r3_unhold mb2
+out=$($LOCAL_MERGE_QUEUE status --json 2>&1)
+check "after the run: no run, an empty queue"                                      '[[ "$(echo "$out" | mbq "j.repos[0].run")" == null && "$(echo "$out" | mbq "j.repos[0].entries.length")" == 0 ]]'
+# A lock whose holder is gone is debris, not a run.
+mkdir -p "$LOCAL_MERGE_QUEUE_STATE/locks/mb2"
+dead=$(sh -c 'echo $$')
+echo "{\"pid\":$dead,\"since\":\"2026-01-01T00:00:00.000Z\"}" > "$LOCAL_MERGE_QUEUE_STATE/locks/mb2/owner.json"
+out=$($LOCAL_MERGE_QUEUE status --json 2>&1)
+check "a lock whose holder is gone is no run"                                      '[[ "$(echo "$out" | mbq "j.repos[0].run")" == null ]]'
+rm -rf "$LOCAL_MERGE_QUEUE_STATE/locks/mb2"
+
+echo
+echo "── menu bar · what the item draws ─────────────────────────────────────────"
+RENDER="node $HERE/menubar/render.mjs"
+mbfix () {  # name, JSON
+  printf '%s' "$2" > "$ROOT/mbfix-$1.json"
+}
+mbfix empty '{"version":1,"repos":[{"repo":"acme-site","entries":[],"run":null,"knownRed":[]}]}'
+mbfix waiting '{"version":1,"repos":[{"repo":"acme-site","mainBranch":"main","run":null,"entries":[
+ {"position":1,"branch":"docs-fix","state":"enqueued","lanes":["docs"],"note":"Fix the install steps","ahead":2,"behind":0,"pr":{"number":7,"url":"https://github.com/acme/site/pull/7"}},
+ {"position":2,"branch":"api-retry","state":"approved","lanes":["app","docs"],"note":"","ahead":1,"behind":3,"pr":{"number":8,"url":"https://github.com/acme/site/pull/8"}},
+ {"position":3,"branch":"footer-copy","state":"approved","lanes":[],"note":"","pr":{"number":null,"url":null}}]}]}'
+mbfix stalled '{"version":1,"repos":[{"repo":"acme-site","mainBranch":"main","run":null,"entries":[
+ {"position":1,"branch":"docs-fix","state":"stalled","stallReason":"gate failed after rebase in lane app","lanes":["app"],"note":"","pr":{"url":"https://github.com/acme/site/pull/7"}},
+ {"position":2,"branch":"api-retry","state":"approved","lanes":["app"],"note":"","pr":{"url":"https://github.com/acme/site/pull/8"}}]}]}'
+mbfix landing '{"version":1,"repos":[{"repo":"acme-site","mainBranch":"main","run":{"state":"running","pid":4242,"since":"2026-11-28T10:00:00.000Z","ageSeconds":240,"branches":["docs-fix"]},"entries":[
+ {"position":1,"branch":"docs-fix","state":"landing","lanes":["docs"],"note":"","pr":{"url":"https://github.com/acme/site/pull/7"}},
+ {"position":2,"branch":"api-retry","state":"approved","lanes":["app"],"note":"","pr":{"url":"https://github.com/acme/site/pull/8"}}]}]}'
+out=$($RENDER < "$ROOT/mbfix-empty.json")
+check "an empty queue: only the tray symbol in the menu bar, one line saying so, a Refresh line" '[[ "$(echo "$out" | sed -n 1p)" == "| sfimage=tray" && "$out" == *"The merge queue is empty"* && "$(echo "$out" | tail -1)" == "Refresh | symbolize=false emojize=false refresh=true" ]]'
+out=$($RENDER < "$ROOT/mbfix-waiting.json")
+check "a waiting queue: the symbol and the number of entries"                       '[[ "$(echo "$out" | sed -n 1p)" == "3 | sfimage=tray.full" ]]'
+check "…a section for the repository, the entries in order, each with its state, lanes and pull request" '[[ "$out" == *"acme-site: 3 branches"* && "$out" == *"1. docs-fix  ·  waiting for approval  ·  docs | symbolize=false emojize=false href=https://github.com/acme/site/pull/7 tooltip=\"Fix the install steps. 2 commits ahead, 0 behind main\""* && "$out" == *"2. api-retry  ·  approved  ·  app, docs | "* && "$out" == *"3. footer-copy  ·  approved | symbolize=false emojize=false"* ]]'
+check "…an entry with no known pull request has no link"                           '[[ "$(echo "$out" | grep "3. footer-copy")" != *href=* ]]'
+out=$($RENDER < "$ROOT/mbfix-stalled.json")
+check "a stalled entry: the warning symbol in red, and the reason on its own line"  '[[ "$(echo "$out" | sed -n 1p)" == "2 | sfimage=exclamationmark.triangle.fill sfcolor=#E5484D" && "$out" == *"Stalled: gate failed after rebase in lane app | "* ]]'
+# Every repository in the configuration is listed: the busy ones as sections, then the empty ones, one line each.
+mbfix idle '{"version":1,"repos":[
+ {"repo":"acme-site","mainBranch":"main","githubRepo":"acme/site","run":null,"entries":[{"position":1,"branch":"docs-fix","state":"enqueued","lanes":[],"note":"","pr":{"url":"https://github.com/acme/site/pull/7"}}]},
+ {"repo":"docs-site","githubRepo":"acme/docs-site","run":null,"entries":[]},
+ {"repo":"myapp","run":null,"entries":[]}]}'
+mbfix allidle '{"version":1,"repos":[{"repo":"docs-site","githubRepo":"acme/docs-site","run":null,"entries":[]},{"repo":"myapp","run":null,"entries":[]}]}'
+mbfix norepos '{"version":1,"repos":[]}'
+out=$($RENDER < "$ROOT/mbfix-idle.json")
+check "one busy and two empty repositories: all three drawn, the busy one first, each empty one as one line ending in empty" '[[ "$out" == *"acme-site: 1 branch | "* && "$out" == *"docs-site  ·  empty | "* && "$out" == *"myapp  ·  empty | "* && $(echo "$out" | grep -n "acme-site: 1 branch" | cut -d: -f1) -lt $(echo "$out" | grep -n "docs-site  ·  empty" | cut -d: -f1) && $(echo "$out" | grep -n "docs-site  ·  empty" | cut -d: -f1) -lt $(echo "$out" | grep -n "myapp  ·  empty" | cut -d: -f1) ]]'
+check "…the empty repositories form one section: one separator before them, none between them" '[[ "$(echo "$out" | sed -n "/1. docs-fix/,\$p" | sed -n 2p)" == "---" && "$(echo "$out" | grep -c "^---$")" == 3 ]]'
+check "…an empty line is gray; the one with a githubRepo opens its pull requests page and the one without has no link" '[[ "$(echo "$out" | grep "docs-site  ·  empty")" == "docs-site  ·  empty | symbolize=false emojize=false href=https://github.com/acme/docs-site/pulls color=gray" && "$(echo "$out" | grep "myapp  ·  empty")" == "myapp  ·  empty | symbolize=false emojize=false color=gray" ]]'
+check "…the title line counts the waiting entry and ignores the empty repositories" '[[ "$(echo "$out" | sed -n 1p)" == "1 | sfimage=tray.full" ]]'
+out=$($RENDER < "$ROOT/mbfix-allidle.json")
+check "every repository empty: the empty-queue line, a separator, then each repository listed" '[[ "$(echo "$out" | sed -n 3p)" == "The merge queue is empty | symbolize=false emojize=false" && "$(echo "$out" | sed -n 4p)" == "---" && "$(echo "$out" | sed -n 5p)" == "docs-site  ·  empty | "* && "$(echo "$out" | sed -n 6p)" == "myapp  ·  empty | "* && "$(echo "$out" | tail -2 | head -1)" == "---" ]]'
+check "…the title is still the tray alone" '[[ "$(echo "$out" | sed -n 1p)" == "| sfimage=tray" ]]'
+out=$($RENDER < "$ROOT/mbfix-norepos.json")
+check "a configuration with no repository: the empty-queue line and Refresh, no list" '[[ "$out" == "| sfimage=tray
+---
+The merge queue is empty | symbolize=false emojize=false
+---
+Refresh | symbolize=false emojize=false refresh=true" ]]'
+mbfix idlehostile '{"version":1,"repos":[{"repo":"docs|site /Users/someone/x","githubRepo":"bad repo|name","run":null,"entries":[]}]}'
+out=$($RENDER < "$ROOT/mbfix-idlehostile.json")
+check "an empty repository's name is cleaned like any other text, and a githubRepo that is not owner/name gets no link" '[[ "$out" != *someone* && -z "$(echo "$out" | awk -F" [|] " "NF>2")" && "$out" != *href=* ]]'
+out=$($RENDER < "$ROOT/mbfix-landing.json")
+check "a run in progress: the merge symbol, the count of the rest, the run first"   '[[ "$(echo "$out" | sed -n 1p)" == "1 | sfimage=arrow.triangle.merge sfcolor=#3E8EF7" && "$(echo "$out" | sed -n 4p)" == "Landing docs-fix, 4 min | "* ]]'
+check "…the entry being landed says so"                                             '[[ "$out" == *"1. docs-fix  ·  landing  ·  docs | "* ]]'
+check "no line acts on the queue: no bash, terminal or params action anywhere"      '! { for f in empty waiting stalled landing; do $RENDER < "$ROOT/mbfix-$f.json"; done | grep -Eq "(bash|terminal|params|shortcut)="; }'
+# Text that came from the queue is cleaned: a pipe would start a parameter, a path under the home folder, an environment value and a token must not appear.
+mbfix hostile '{"version":1,"repos":[{"repo":"acme-site","mainBranch":"main","run":null,"entries":[
+ {"position":1,"branch":"docs-fix","state":"stalled","stallReason":"cannot read /Users/someone/private/repo/file.txt with GH_TOKEN=ghp_abcdefghijklmnop12345 | and more","lanes":[],"note":"see ~/Documents/secret.md and /home/other/x | y","pr":{"url":"https://github.com/acme/site/pull/7"}}]}]}'
+out=$($RENDER < "$ROOT/mbfix-hostile.json")
+check "a path under the home folder, an environment value and a token never reach the menu" '[[ "$out" != *someone* && "$out" != *"/Users/"* && "$out" != *Documents* && "$out" != */home/* && "$out" != *ghp_* && "$out" != *abcdefghijklmnop* ]]'
+check "…and a pipe in the queue's text cannot start a parameter (one separator a line)" '[[ -z "$(echo "$out" | awk -F" [|] " "NF>2")" ]]'
+mbfix error '{"version":1,"error":"no config at /Users/someone/.config/local-merge-queue/repos.json\n  Write one there"}'
+out=$($RENDER < "$ROOT/mbfix-error.json")
+check "an error from the tool: one plain line, no path"                              '[[ "$(echo "$out" | sed -n 1p)" == "| sfimage=exclamationmark.circle" && "$out" == *"The merge queue could not be read: no config at …"* && "$out" != *someone* ]]'
+out=$(echo 'not json' | $RENDER)
+check "an answer that is not JSON: one plain line"                                   '[[ "$out" == *"something unreadable"* ]]'
+out=$($RENDER --missing)
+check "a tool that cannot be started: one plain line"                                '[[ "$out" == *"local-merge-queue is not installed, or not on the PATH"* ]]'
+
+# The plugin script itself, run through a link in a plugin folder as SwiftBar runs it.
+cat > "$ROOT/mb-tool" <<SH
+#!/bin/sh
+exec env LOCAL_MERGE_QUEUE_CONFIG="$ROOT/mb-repos.json" LOCAL_MERGE_QUEUE_STATE="$ROOT/mb-state" node "$HERE/local-merge-queue.mjs" "\$@"
+SH
+chmod +x "$ROOT/mb-tool"
+mkdir -p "$ROOT/mb-plugins"
+ln -s "$HERE/menubar/merge-queue.30s.sh" "$ROOT/mb-plugins/merge-queue.30s.sh"
+out=$(XDG_CONFIG_HOME="$ROOT/mb-xdg" LOCAL_MERGE_QUEUE_BIN="$ROOT/mb-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+check "the plugin, run through its link: the real queue drawn (a stall shows the warning symbol)" '[[ "$(echo "$out" | sed -n 1p)" == "3 | sfimage=exclamationmark.triangle.fill sfcolor=#E5484D" && "$out" == *"docs-fix  ·  waiting for approval"* && "$out" == *"Stalled: gate failed after rebase in lane rest"* ]]'
+check "…it prints no path of the sandbox or of the home folder"                       '[[ "$out" != *"$ROOT"* && "$out" != *"$HOME"* ]]'
+out=$(HOME="$ROOT/mb-nohome" PATH=/usr/bin:/bin LOCAL_MERGE_QUEUE_BIN="$ROOT/no-such-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+check "a tool path that does not run: one plain line, not a stack trace"              '[[ "$out" == *"| sfimage=exclamationmark.circle"* && "$out" == *"not installed"* ]]'
+printf '#!/bin/sh\nexec sleep 30\n' > "$ROOT/mb-hang"; chmod +x "$ROOT/mb-hang"
+out=$(node -e "import('$HERE/menubar/render.mjs').then(m=>process.stdout.write(m.runAndRender(['$ROOT/mb-hang'],{timeoutMs:500})))")
+check "a tool that hangs is ended, and the item says it did not answer"                 '[[ "$out" == *"The merge queue did not answer in time"* ]]'
+mkdir -p "$ROOT/mb-lonely"; cp "$HERE/menubar/merge-queue.30s.sh" "$HERE/menubar/render.mjs" "$ROOT/mb-lonely/"
+out=$(HOME="$ROOT/mb-nohome" PATH=/usr/bin:/bin "$ROOT/mb-lonely/merge-queue.30s.sh" 2>&1)
+check "with no tool anywhere: one plain line saying it is not installed"               '[[ "$out" == *"local-merge-queue is not installed, or not on the PATH"* ]]'
+mkdir -p "$ROOT/mb-envhome/.config/local-merge-queue"
+echo "LOCAL_MERGE_QUEUE_BIN=$ROOT/mb-tool" > "$ROOT/mb-envhome/.config/local-merge-queue/menubar.env"
+out=$(env -i HOME="$ROOT/mb-envhome" PATH=/usr/bin:/bin "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+check "SwiftBar's bare environment: the item reads its variables from menubar.env"      '[[ "$(echo "$out" | sed -n 1p)" == "3 | sfimage=exclamationmark.triangle.fill"* ]]'
+printf '#!/bin/sh\necho "the queue is empty"\n' > "$ROOT/mb-old-tool"; chmod +x "$ROOT/mb-old-tool"
+out=$(XDG_CONFIG_HOME="$ROOT/mb-xdg" LOCAL_MERGE_QUEUE_BIN="$ROOT/mb-old-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+check "a tool from before status --json: one plain line saying it is too old"           '[[ "$out" == *"too old for the menu bar item"* ]]'
+check "the plugin is executable and carries SwiftBar's metadata"                       '[[ -x "$HERE/menubar/merge-queue.30s.sh" ]] && grep -q "<xbar.title>" "$HERE/menubar/merge-queue.30s.sh" && grep -q "swiftbar.refreshOnOpen" "$HERE/menubar/merge-queue.30s.sh"'
+
+echo
+echo "── menu bar · menubar install and uninstall ──────────────────────────────"
+PLUG="$ROOT/mb-swiftbar"; mkdir -p "$PLUG"
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR=absent LOCAL_MERGE_QUEUE_CONFIG="$ROOT/none.json" $LOCAL_MERGE_QUEUE menubar install 2>&1); rc=$?
+check "SwiftBar not installed: refused with one clear line"                            '[[ $rc == 1 && "$(echo "$out" | wc -l | tr -d " ")" == 1 && "$out" == *"SwiftBar is not installed"* ]]'
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR=unset LOCAL_MERGE_QUEUE_CONFIG="$ROOT/none.json" $LOCAL_MERGE_QUEUE menubar install 2>&1); rc=$?
+check "no plugin folder set: refused with one clear line"                              '[[ $rc == 1 && "$(echo "$out" | wc -l | tr -d " ")" == 1 && "$out" == *"no plugin folder set"* ]]'
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$PLUG" LOCAL_MERGE_QUEUE_CONFIG="$ROOT/none.json" $LOCAL_MERGE_QUEUE menubar install 2>&1); rc=$?
+check "install links the plugin (it needs no configuration)"                           '[[ $rc == 0 && -L "$PLUG/merge-queue.30s.sh" && "$(readlink "$PLUG/merge-queue.30s.sh")" == "$HERE/menubar/merge-queue.30s.sh" ]]'
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$PLUG" $LOCAL_MERGE_QUEUE menubar install 2>&1); rc=$?
+check "installing again is harmless"                                                    '[[ $rc == 0 && -L "$PLUG/merge-queue.30s.sh" ]]'
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$PLUG" $LOCAL_MERGE_QUEUE menubar uninstall 2>&1); rc=$?
+check "uninstall removes the link and only the link"                                    '[[ $rc == 0 && ! -e "$PLUG/merge-queue.30s.sh" && -f "$HERE/menubar/merge-queue.30s.sh" ]]'
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$PLUG" $LOCAL_MERGE_QUEUE menubar uninstall 2>&1); rc=$?
+check "uninstall with nothing installed says so, exit 0"                                '[[ $rc == 0 && "$out" == *"no menu bar item installed"* ]]'
+echo "mine" > "$PLUG/merge-queue.30s.sh"
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$PLUG" $LOCAL_MERGE_QUEUE menubar install 2>&1); rc=$?
+out2=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$PLUG" $LOCAL_MERGE_QUEUE menubar uninstall 2>&1); rc2=$?
+check "a file of that name that is not a link is never replaced or removed"             '[[ $rc == 1 && $rc2 == 1 && "$(cat "$PLUG/merge-queue.30s.sh")" == mine ]]'
+rm -f "$PLUG/merge-queue.30s.sh"
+ln -s "$ROOT/mb-tool" "$PLUG/merge-queue.30s.sh"
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$PLUG" $LOCAL_MERGE_QUEUE menubar uninstall 2>&1); rc=$?
+check "a link of that name to something else is left alone"                             '[[ $rc == 1 && -L "$PLUG/merge-queue.30s.sh" ]]'
+rm -f "$PLUG/merge-queue.30s.sh"
+out=$($LOCAL_MERGE_QUEUE menubar 2>&1); rc=$?
+check "menubar with no action prints the usage"                                         '[[ $rc == 1 && "$out" == *"usage: local-merge-queue menubar install | uninstall"* ]]'
+
+# A plugin folder that is inside another tool's repository: the link is excluded there locally, and nothing tracked changes.
+git init -q -b main "$ROOT/mb-other-tool"
+( cd "$ROOT/mb-other-tool" && git config user.email t@t.t && git config user.name T && mkdir plugins && echo "# a plugin" > plugins/other.5s.sh && printf 'cache/\n' > .gitignore && git add -A && git commit -qm "other tool" )
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$ROOT/mb-other-tool/plugins" $LOCAL_MERGE_QUEUE menubar install 2>&1); rc=$?
+check "install into a plugin folder inside a git repository: the link exists"           '[[ $rc == 0 && -L "$ROOT/mb-other-tool/plugins/merge-queue.30s.sh" ]]'
+check "…its exact name is in that repository's local exclude file"                       'grep -qx "/plugins/merge-queue.30s.sh" "$ROOT/mb-other-tool/.git/info/exclude"'
+check "…git sees no change there, and the tracked .gitignore is untouched"              '[[ -z "$(git -C "$ROOT/mb-other-tool" status --porcelain)" && "$(cat "$ROOT/mb-other-tool/.gitignore")" == "cache/" ]]'
+LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$ROOT/mb-other-tool/plugins" $LOCAL_MERGE_QUEUE menubar install >/dev/null 2>&1
+check "…installing again adds the line once"                                             '[[ "$(grep -cx "/plugins/merge-queue.30s.sh" "$ROOT/mb-other-tool/.git/info/exclude")" == 1 ]]'
+out=$(LOCAL_MERGE_QUEUE_TEST_SWIFTBAR="$ROOT/mb-other-tool/plugins" $LOCAL_MERGE_QUEUE menubar uninstall 2>&1); rc=$?
+check "uninstall removes the link and the exclude line, and git still sees no change"   '[[ $rc == 0 && ! -e "$ROOT/mb-other-tool/plugins/merge-queue.30s.sh" && -z "$(grep -x "/plugins/merge-queue.30s.sh" "$ROOT/mb-other-tool/.git/info/exclude")" && -z "$(git -C "$ROOT/mb-other-tool" status --porcelain)" ]]'
+
+export PATH="$MB_SAVED_PATH"; unset LOCAL_MERGE_QUEUE_TODAY
+cd "$ROOT/repo"
+# MENUBAR-END
+
 echo
 echo "════════════════════════════════════════════════════════════════"
 echo "  passed $PASS   failed $FAIL"

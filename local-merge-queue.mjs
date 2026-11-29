@@ -50,7 +50,11 @@ const red = s => `[31m${s}[0m`
 const green = s => `[32m${s}[0m`
 const yellow = s => `[33m${s}[0m`
 
+// `status --json` must never fail its caller, so it sets this: a refusal then throws, and the
+// command turns the message into the JSON object's `error` field instead of exiting.
+let dieThrows = false
 function die (msg, code = 1) {
+  if (dieThrows) throw new Error(msg)
   console.error(red(`local-merge-queue: ${msg}`))
   process.exit(code)                    // `process.exit` skips every `finally`; the exit handler below releases what this process holds
 }
@@ -244,18 +248,22 @@ const fmtMinutes = m => {
 // the lock's owner record, `lockStale` treats a lock whose run is dead but whose gate
 // group is alive as held, and the message names the group.
 let gateLock = null        // { dir, token }: the landing lock this process holds
-function noteGateGroup (pgid) {
+// Rewrites a field of the lock's owner record (atomically, and only while the lock is still this
+// process's), so `status` can say what the run is doing: its gate group, and the entry it is landing.
+function noteOwner (field, value) {
   if (!gateLock) return
   try {
     const f = path.join(gateLock.dir, 'owner.json')
     const o = readJSON(f, null)
     if (!o || o.token !== gateLock.token) return
-    if (pgid) o.gatePgid = pgid; else delete o.gatePgid
+    if (value) o[field] = value; else delete o[field]
     const tmp = `${f}.tmp-${process.pid}`
     fs.writeFileSync(tmp, JSON.stringify(o))
     fs.renameSync(tmp, f)
   } catch { /* the lock was released or taken over meanwhile */ }
 }
+const noteGateGroup = pgid => noteOwner('gatePgid', pgid)
+const noteLanding = branch => noteOwner('landing', branch)
 
 const groupHint = pgid => `ps -o pid,pgid,etime,command -g ${pgid}`
 
@@ -1968,6 +1976,7 @@ function cmdEnqueue (cfg, args) {
   // see. Refuse, and say exactly how to fix it. This checks only that a PR
   // exists; whether it is draft is deliberately not policed, because "not ready
   // to land" is a judgement the person approving it makes, not this tool.
+  let prNumber = null
   if (repo.githubRepo) {
     const pr = prFor(repo, branch)
     if (!pr) {
@@ -1980,6 +1989,7 @@ function cmdEnqueue (cfg, args) {
           `  how to verify, and any decision that is the owner's rather than an agent's.`)
     }
     console.log(dim(`  pull request: #${pr.number}${pr.isDraft ? ' (draft)' : ''}`))
+    prNumber = pr.number
   }
 
   const found = {}
@@ -1993,6 +2003,7 @@ function cmdEnqueue (cfg, args) {
       existing.worktree = worktree
       existing.lanes = lanes
       existing.reached = found.reached
+      if (prNumber) existing.pr = prNumber
       if (args['--note']) existing.note = args['--note']
       if (args['--after']) existing.after = args['--after']
       if (args['--no-rebase']) existing.noRebase = true
@@ -2006,6 +2017,7 @@ function cmdEnqueue (cfg, args) {
       after: args['--after'] || null,
       lanes,
       reached: found.reached,
+      ...(prNumber ? { pr: prNumber } : {}),
       ...(args['--no-rebase'] ? { noRebase: true } : {}),
       status: 'enqueued',                 // enqueued → approved (the owner's word) → landed
       enqueued: nowISO()
@@ -2083,6 +2095,201 @@ function cmdStatus (cfg, args) {
     reportUndeployedTip(key, cfg.repos[key])
     reportKept(key, q)
   }
+}
+
+// ─── menubar: the SwiftBar item ───────────────────────────────────────────────
+//
+// `menubar install` links menubar/merge-queue.30s.sh into the folder SwiftBar reads its plugins
+// from, and `menubar uninstall` removes that link. Nothing else is touched: SwiftBar's own
+// settings are read, never written, and a plugin folder that sits inside a git repository
+// (another tool's `plugins/`, say) gets the link's exact name in that repository's local exclude
+// file, `.git/info/exclude`, so the link is not a change in its tracked files. Uninstall removes
+// that line again.
+const MENUBAR_PLUGIN = path.join(HERE, 'menubar', 'merge-queue.30s.sh')
+const MENUBAR_LINK_NAME = 'merge-queue.30s.sh'
+
+function swiftBarFolder () {
+  // A TEST SEAM: LOCAL_MERGE_QUEUE_TEST_SWIFTBAR names the plugin folder, or says `absent` (SwiftBar
+  // is not installed) or `unset` (it has no plugin folder), so the tests never read the real settings.
+  const seam = process.env.LOCAL_MERGE_QUEUE_TEST_SWIFTBAR
+  if (seam === 'absent') die('SwiftBar is not installed; install it (brew install swiftbar, or swiftbar.app) and open it once to choose its plugin folder')
+  if (seam === 'unset') die('SwiftBar has no plugin folder set; open SwiftBar and choose one, then run this again')
+  if (seam) return real(seam)
+  if (process.platform !== 'darwin') die('the menu bar item needs macOS and SwiftBar')
+  const app = spawnSync('open', ['-Ra', 'SwiftBar'], { stdio: 'ignore' })
+  if (app.status !== 0) die('SwiftBar is not installed; install it (brew install swiftbar, or swiftbar.app) and open it once to choose its plugin folder')
+  const r = spawnSync('defaults', ['read', 'com.ameba.SwiftBar', 'PluginDirectory'], { encoding: 'utf8' })
+  const dir = r.status === 0 ? r.stdout.trim() : ''
+  if (!dir) die('SwiftBar has no plugin folder set; open SwiftBar and choose one, then run this again')
+  const folder = expand(dir)
+  if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) die(`SwiftBar's plugin folder ${folder} does not exist`)
+  return folder
+}
+
+// The exclude file and the link's path as that repository names it, when the folder is in one.
+function excludeFor (folder, link) {
+  const top = gitTry(['rev-parse', '--show-toplevel'], folder)
+  if (!top.ok) return null
+  const file = gitTry(['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], folder)
+  if (!file.ok) return null
+  const rel = path.relative(real(top.out), path.join(real(folder), path.basename(link)))
+  return { file: file.out, line: `/${rel.split(path.sep).join('/')}`, top: top.out }
+}
+
+function cmdMenubar (args) {
+  const action = args._[0]
+  if (action !== 'install' && action !== 'uninstall') die('usage: local-merge-queue menubar install | uninstall')
+  const folder = swiftBarFolder()
+  const link = path.join(folder, MENUBAR_LINK_NAME)
+  const exclude = excludeFor(folder, link)
+  let existing = null
+  try { existing = fs.lstatSync(link) } catch { /* nothing there */ }
+
+  if (action === 'install') {
+    if (!fs.existsSync(MENUBAR_PLUGIN)) die(`the plugin is missing from this copy of the tool (${MENUBAR_PLUGIN})`)
+    if (existing && !existing.isSymbolicLink()) die(`${link} exists and is not a link this command made; move it aside first`)
+    if (existing) fs.unlinkSync(link)
+    fs.symlinkSync(MENUBAR_PLUGIN, link)
+    if (exclude && !gitTry(['check-ignore', '-q', link], folder).ok) {
+      const have = fs.existsSync(exclude.file) ? fs.readFileSync(exclude.file, 'utf8') : ''
+      if (!have.split('\n').includes(exclude.line)) {
+        fs.mkdirSync(path.dirname(exclude.file), { recursive: true })
+        fs.writeFileSync(exclude.file, have + (have && !have.endsWith('\n') ? '\n' : '') + exclude.line + '\n')
+      }
+      console.log(dim(`  ${exclude.line} is in ${exclude.file}, so the link is no change in that repository`))
+    }
+    console.log(`${green('installed')} ${link} -> ${MENUBAR_PLUGIN}`)
+    console.log(dim('  SwiftBar loads it within a few seconds. Remove it with: local-merge-queue menubar uninstall'))
+    process.exit(0)
+  }
+
+  // uninstall: the link by its exact path, and nothing else of the same name.
+  if (!existing) { console.log(dim(`no menu bar item installed (${link} does not exist)`)); process.exit(0) }
+  if (!existing.isSymbolicLink() || path.basename(fs.readlinkSync(link)) !== MENUBAR_LINK_NAME) die(`${link} is not a link this command made; leaving it alone`)
+  fs.unlinkSync(link)
+  if (exclude && fs.existsSync(exclude.file)) {
+    const have = fs.readFileSync(exclude.file, 'utf8')
+    const kept = have.split('\n').filter(l => l !== exclude.line)
+    if (kept.length !== have.split('\n').length) fs.writeFileSync(exclude.file, kept.join('\n'))
+  }
+  console.log(`${green('removed')} ${link}`)
+  process.exit(0)
+}
+
+// ─── status --json: the queue as data ─────────────────────────────────────────
+//
+// FOR PROGRAMS, A MENU BAR ITEM FIRST. It reads state and nothing else: no lock is taken (the queue
+// file is replaced atomically, so a reader without the lock never meets half of it), no pull
+// request is looked up (that is a network call, and the number is read from the entry, where
+// `enqueue` wrote it), and the only git it starts is one `rev-list --left-right --count` for each
+// entry, in the primary checkout, which reads refs and the commit graph and takes no lock. Each call
+// is killed after three seconds and the whole command stops starting them after six, so the answer
+// comes in well under ten seconds however a checkout behaves; the entries it skipped carry null
+// counts.
+//
+// IT NEVER FAILS ITS CALLER. Whatever goes wrong (no config, an unreadable queue file, a bug), it
+// prints one JSON object with an `error` field and exits 0, so a program that reads it needs no
+// second code path for "the tool broke".
+const STATUS_GIT_CALL_MS = 3000
+const STATUS_GIT_TOTAL_MS = 6000
+
+function deltaFor (repo, branch, deadline) {
+  const left = deadline - Date.now()
+  if (left <= 0) return { ahead: null, behind: null }
+  const r = spawnSync('git', ['rev-list', '--left-right', '--count', `${repo.mainBranch}...${branch}`], {
+    cwd: repo.checkout,
+    encoding: 'utf8',
+    timeout: Math.min(STATUS_GIT_CALL_MS, left),
+    killSignal: 'SIGKILL',
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }
+  })
+  if (r.status !== 0) return { ahead: null, behind: null }
+  const [behind, ahead] = String(r.stdout).trim().split(/\s+/).map(Number)
+  return Number.isInteger(ahead) && Number.isInteger(behind) ? { ahead, behind } : { ahead: null, behind: null }
+}
+
+// The landing run of one repo, as the lock describes it. `running`: the holder is alive.
+// `gate-outliving`: the run died and its gate still runs, so the lock stays held. A lock whose
+// holder is gone and whose gate is gone is debris, which the next `land` clears: no run.
+function runOf (key, entries) {
+  const dir = path.join(LOCK_DIR, key)
+  if (!fs.existsSync(dir)) return null
+  const owner = readJSON(path.join(dir, 'owner.json'), null)
+  const alive = !!owner && Number.isInteger(owner.pid) && pidAlive(owner.pid)
+  const gateAlive = !alive && groupAlive(owner?.gatePgid)
+  if (!alive && !gateAlive) return null
+  const since = typeof owner.since === 'string' && Number.isFinite(Date.parse(owner.since)) ? owner.since : null
+  const inQueue = new Set(entries.map(e => e.branch))
+  const branches = new Set(entries.filter(e => e.batch && Array.isArray(e.batch.with)).flatMap(e => e.batch.with))
+  if (typeof owner.landing === 'string') branches.add(owner.landing)
+  return {
+    state: alive ? 'running' : 'gate-outliving',
+    pid: owner.pid,
+    since,
+    ageSeconds: since ? Math.max(0, Math.round((Date.now() - Date.parse(since)) / 1000)) : null,
+    branches: [...branches].filter(b => inQueue.has(b))
+  }
+}
+
+function statusData (cfg, args) {
+  const q = loadQueue()
+  const only = args._[0]
+  if (only && !cfg.repos[only]) throw new Error(`"${only}" is not a configured repository`)
+  const keys = only ? [only] : Object.keys(cfg.repos)
+  const deadline = Date.now() + STATUS_GIT_TOTAL_MS
+  const total = { entries: 0, enqueued: 0, approved: 0, stalled: 0, landing: 0, runs: 0 }
+  const repos = keys.map(key => {
+    const repo = cfg.repos[key]
+    const mine = q.entries.filter(e => e.repo === key)
+    const run = runOf(key, mine)
+    if (run?.state === 'running') total.runs++
+    let knownRed = []
+    try { knownRed = knownRedEntries(repo) } catch { /* an unreadable allow-list is not a reason to hide the queue */ }
+    const entries = mine.map((e, i) => {
+      const landing = run?.state === 'running' && run.branches.includes(e.branch)
+      const state = landing ? 'landing' : e.status
+      const pr = Number.isInteger(e.pr) ? e.pr : null
+      const slug = repo.githubRepo || null
+      total.entries++
+      if (state in total) total[state]++
+      return {
+        position: i + 1,
+        branch: e.branch,
+        state,
+        status: e.status,
+        stallReason: e.status === 'stalled' ? (e.stallReason || 'stalled') : null,
+        ownerCall: !!e.ownerCall,
+        lanes: multiLane(repo) && e.lanes ? laneLabels(e) : [],
+        note: e.note || '',
+        after: e.after || null,
+        noRebase: !!e.noRebase,
+        enqueued: e.enqueued || null,
+        approved: e.approved || null,
+        pr: {
+          number: pr,
+          // The number is recorded when the entry is enqueued; an entry from before that has none, and
+          // its link is a search for the branch's pull request.
+          url: slug ? (pr ? `https://github.com/${slug}/pull/${pr}` : `https://github.com/${slug}/pulls?q=${encodeURIComponent(`is:pr head:${e.branch}`)}`) : null
+        },
+        ...deltaFor(repo, e.branch, deadline),
+        worktree: e.worktree || null
+      }
+    })
+    return { repo: key, checkout: repo.checkout, mainBranch: repo.mainBranch, githubRepo: repo.githubRepo || null, run, entries, knownRed }
+  })
+  return { version: 1, generatedAt: nowISO(), summary: total, repos }
+}
+
+function cmdStatusJson (args) {
+  const log = console.log
+  console.log = (...a) => console.error(...a)          // nothing but the one JSON object reaches stdout
+  dieThrows = true
+  let out
+  try { out = statusData(loadConfig(), args) } catch (e) { out = { version: 1, generatedAt: nowISO(), error: String(e?.message || e) } }
+  console.log = log
+  const text = JSON.stringify(out, null, 2) + '\n'
+  try { fs.writeSync(1, text) } catch { log(text) }
+  process.exit(0)
 }
 
 // Landed entries whose worktree the run kept (it held files made after the gate): still on
@@ -2697,6 +2904,9 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
         continue
       }
 
+      // Said in the lock's owner record, so `status` (and the menu bar item) can name the entry
+      // this run is landing.
+      noteLanding(entry.branch)
       const wt = entry.worktree
       if (!fs.existsSync(wt)) {
         die(`the worktree for "${entry.branch}" is gone (${wt}) — dequeue the entry or repair the worktree`)
@@ -3204,6 +3414,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
     //    its own content. A cleanup-only entry gates no lane, so in a one-lane repo
     //    `landedLanes` would miss it; the final check there runs whenever anything landed.
     if (landed.length) {
+      noteLanding(null)
       const finalLanes = multiLane(repo)
         ? Object.keys(repo.lanes).filter(n => landedLanes.includes(n))
         : Object.keys(repo.lanes)
@@ -3274,6 +3485,8 @@ ${bold('local-merge-queue')} — a local merge queue for git repositories
       ask for ${dim('git merge origin/<main>')} in the worktree.
 
   ${bold('local-merge-queue status')} [repo]        Show the queue, each entry's state and delta.
+      ${bold('--json')}: the same as one JSON object, for programs. It reads state only, takes no
+      lock, and never fails: an error comes back as an "error" field, with exit 0.
   ${bold('local-merge-queue approve')} <branch>… | --all [--repo R]
       ${bold('The owner\'s word.')} Moves entries from enqueued to approved.
   ${bold('local-merge-queue unapprove')} <branch>… | --all [--repo R]
@@ -3295,6 +3508,9 @@ ${bold('local-merge-queue')} — a local merge queue for git repositories
       Continue after a stall has been resolved in the worktree. Retries every
       stalled entry in queue order. The power check of ${bold('land')} applies.
   ${bold('local-merge-queue dequeue')} <branch>       Remove an entry; the branch is left untouched.
+  ${bold('local-merge-queue menubar')} install | uninstall
+      Link the SwiftBar plugin that shows the queue into SwiftBar's plugin folder, or
+      remove that link. The item only shows; it never approves, lands or reorders.
 
 Full contract: ${path.join(HERE, 'README.md')}
 `)
@@ -3318,6 +3534,9 @@ const [, , cmd, ...rest] = process.argv
 const args = parseArgs(rest)
 
 if (!cmd || cmd === 'help' || cmd === '--help') { cmdHelp(); process.exit(0) }
+
+if (cmd === 'status' && args['--json']) cmdStatusJson(args)
+if (cmd === 'menubar') cmdMenubar(args)               // needs no configuration: it links a file
 
 const cfg = loadConfig()
 const commands = {
