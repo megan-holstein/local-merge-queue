@@ -3234,6 +3234,30 @@ check "…a section for the repository, the entries in order, each with its stat
 check "…an entry with no known pull request has no link"                           '[[ "$(echo "$out" | grep "3. footer-copy")" != *href=* ]]'
 out=$($RENDER < "$ROOT/mbfix-stalled.json")
 check "a stalled entry: the warning symbol in red, and the reason on its own line"  '[[ "$(echo "$out" | sed -n 1p)" == "2 | sfimage=exclamationmark.triangle.fill sfcolor=#E5484D" && "$out" == *"Stalled: gate failed after rebase in lane app | "* ]]'
+# Every repository in the configuration is listed: the busy ones as sections, then the empty ones, one line each.
+mbfix idle '{"version":1,"repos":[
+ {"repo":"acme-site","mainBranch":"main","githubRepo":"acme/site","run":null,"entries":[{"position":1,"branch":"docs-fix","state":"enqueued","lanes":[],"note":"","pr":{"url":"https://github.com/acme/site/pull/7"}}]},
+ {"repo":"docs-site","githubRepo":"acme/docs-site","run":null,"entries":[]},
+ {"repo":"myapp","run":null,"entries":[]}]}'
+mbfix allidle '{"version":1,"repos":[{"repo":"docs-site","githubRepo":"acme/docs-site","run":null,"entries":[]},{"repo":"myapp","run":null,"entries":[]}]}'
+mbfix norepos '{"version":1,"repos":[]}'
+out=$($RENDER < "$ROOT/mbfix-idle.json")
+check "one busy and two empty repositories: all three drawn, the busy one first, each empty one as one line ending in empty" '[[ "$out" == *"acme-site: 1 branch | "* && "$out" == *"docs-site  ·  empty | "* && "$out" == *"myapp  ·  empty | "* && $(echo "$out" | grep -n "acme-site: 1 branch" | cut -d: -f1) -lt $(echo "$out" | grep -n "docs-site  ·  empty" | cut -d: -f1) && $(echo "$out" | grep -n "docs-site  ·  empty" | cut -d: -f1) -lt $(echo "$out" | grep -n "myapp  ·  empty" | cut -d: -f1) ]]'
+check "…the empty repositories form one section: one separator before them, none between them" '[[ "$(echo "$out" | sed -n "/1. docs-fix/,\$p" | sed -n 2p)" == "---" && "$(echo "$out" | grep -c "^---$")" == 3 ]]'
+check "…an empty line is gray; the one with a githubRepo opens its pull requests page and the one without has no link" '[[ "$(echo "$out" | grep "docs-site  ·  empty")" == "docs-site  ·  empty | symbolize=false emojize=false href=https://github.com/acme/docs-site/pulls color=gray" && "$(echo "$out" | grep "myapp  ·  empty")" == "myapp  ·  empty | symbolize=false emojize=false color=gray" ]]'
+check "…the title line counts the waiting entry and ignores the empty repositories" '[[ "$(echo "$out" | sed -n 1p)" == "1 | sfimage=tray.full" ]]'
+out=$($RENDER < "$ROOT/mbfix-allidle.json")
+check "every repository empty: the empty-queue line, a separator, then each repository listed" '[[ "$(echo "$out" | sed -n 3p)" == "The merge queue is empty | symbolize=false emojize=false" && "$(echo "$out" | sed -n 4p)" == "---" && "$(echo "$out" | sed -n 5p)" == "docs-site  ·  empty | "* && "$(echo "$out" | sed -n 6p)" == "myapp  ·  empty | "* && "$(echo "$out" | tail -2 | head -1)" == "---" ]]'
+check "…the title is still the tray alone" '[[ "$(echo "$out" | sed -n 1p)" == "| sfimage=tray" ]]'
+out=$($RENDER < "$ROOT/mbfix-norepos.json")
+check "a configuration with no repository: the empty-queue line and Refresh, no list" '[[ "$out" == "| sfimage=tray
+---
+The merge queue is empty | symbolize=false emojize=false
+---
+Refresh | symbolize=false emojize=false refresh=true" ]]'
+mbfix idlehostile '{"version":1,"repos":[{"repo":"docs|site /Users/someone/x","githubRepo":"bad repo|name","run":null,"entries":[]}]}'
+out=$($RENDER < "$ROOT/mbfix-idlehostile.json")
+check "an empty repository's name is cleaned like any other text, and a githubRepo that is not owner/name gets no link" '[[ "$out" != *someone* && -z "$(echo "$out" | awk -F" [|] " "NF>2")" && "$out" != *href=* ]]'
 out=$($RENDER < "$ROOT/mbfix-landing.json")
 check "a run in progress: the merge symbol, the count of the rest, the run first"   '[[ "$(echo "$out" | sed -n 1p)" == "1 | sfimage=arrow.triangle.merge sfcolor=#3E8EF7" && "$(echo "$out" | sed -n 4p)" == "Landing docs-fix, 4 min | "* ]]'
 check "…the entry being landed says so"                                             '[[ "$out" == *"1. docs-fix  ·  landing  ·  docs | "* ]]'

@@ -3,6 +3,10 @@
 // It only shows. No line it prints approves, lands, reorders or dequeues anything: the only actions
 // are opening a pull request in the browser and refreshing the item.
 //
+// The dropdown lists every repository in the configuration: a section for each one that has entries
+// or a run, then one gray line for each of the others (a link to its pull requests where it has a
+// githubRepo).
+//
 //   node render.mjs --run <command...>   (runs `<command...> status --json`, ends it after ten seconds, draws the answer)
 //   node render.mjs < status.json        (draws an answer read from stdin)
 //   node render.mjs --missing            (the tool could not be started)
@@ -70,7 +74,9 @@ export function render (data, { home = os.homedir() } = {}) {
   }
   if (!Array.isArray(data.repos)) return problem('The merge queue answered with something unreadable')
 
+  // Repositories with entries or a run get a section each. The rest are listed after them, one line each.
   const repos = data.repos.filter(r => (r.entries && r.entries.length) || r.run)
+  const idle = data.repos.filter(r => !((r.entries && r.entries.length) || r.run))
   const all = repos.flatMap(r => r.entries || [])
   const runs = repos.filter(r => r.run)
   const landingNow = runs.length > 0
@@ -81,9 +87,8 @@ export function render (data, { home = os.homedir() } = {}) {
   const color = stalled ? ' sfcolor=#E5484D' : landingNow ? ' sfcolor=#3E8EF7' : ''
   const out = [`${waiting ? waiting : ''} | sfimage=${symbol}${color}`.trimStart(), '---']
 
-  if (!repos.length) {
-    out.push(line('The merge queue is empty'))
-  }
+  if (!repos.length && idle.length) out.push(line('The merge queue is empty'), '---')
+  else if (!repos.length) out.push(line('The merge queue is empty'))
 
   repos.forEach((r, i) => {
     if (i) out.push('---')
@@ -115,6 +120,14 @@ export function render (data, { home = os.homedir() } = {}) {
       }
     }
   })
+
+  if (idle.length) {
+    if (repos.length) out.push('---')
+    for (const r of idle) {
+      const slug = typeof r.githubRepo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(r.githubRepo) ? r.githubRepo : ''
+      out.push(line(`${c(r.repo)}  ·  empty`, [slug ? `href=https://github.com/${slug}/pulls` : '', 'color=gray'].filter(Boolean).join(' ')))
+    }
+  }
 
   out.push('---', line('Refresh', 'refresh=true'))
   return out.join('\n') + '\n'
