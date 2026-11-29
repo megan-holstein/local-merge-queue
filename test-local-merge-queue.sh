@@ -3284,7 +3284,7 @@ SH
 chmod +x "$ROOT/mb-tool"
 mkdir -p "$ROOT/mb-plugins"
 ln -s "$HERE/menubar/merge-queue.30s.sh" "$ROOT/mb-plugins/merge-queue.30s.sh"
-out=$(LOCAL_MERGE_QUEUE_BIN="$ROOT/mb-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+out=$(XDG_CONFIG_HOME="$ROOT/mb-xdg" LOCAL_MERGE_QUEUE_BIN="$ROOT/mb-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
 check "the plugin, run through its link: the real queue drawn (a stall shows the warning symbol)" '[[ "$(echo "$out" | sed -n 1p)" == "3 | sfimage=exclamationmark.triangle.fill sfcolor=#E5484D" && "$out" == *"docs-fix  ·  waiting for approval"* && "$out" == *"Stalled: gate failed after rebase in lane rest"* ]]'
 check "…it prints no path of the sandbox or of the home folder"                       '[[ "$out" != *"$ROOT"* && "$out" != *"$HOME"* ]]'
 out=$(HOME="$ROOT/mb-nohome" PATH=/usr/bin:/bin LOCAL_MERGE_QUEUE_BIN="$ROOT/no-such-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
@@ -3300,7 +3300,7 @@ echo "LOCAL_MERGE_QUEUE_BIN=$ROOT/mb-tool" > "$ROOT/mb-envhome/.config/local-mer
 out=$(env -i HOME="$ROOT/mb-envhome" PATH=/usr/bin:/bin "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
 check "SwiftBar's bare environment: the item reads its variables from menubar.env"      '[[ "$(echo "$out" | sed -n 1p)" == "3 | sfimage=exclamationmark.triangle.fill"* ]]'
 printf '#!/bin/sh\necho "the queue is empty"\n' > "$ROOT/mb-old-tool"; chmod +x "$ROOT/mb-old-tool"
-out=$(LOCAL_MERGE_QUEUE_BIN="$ROOT/mb-old-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
+out=$(XDG_CONFIG_HOME="$ROOT/mb-xdg" LOCAL_MERGE_QUEUE_BIN="$ROOT/mb-old-tool" "$ROOT/mb-plugins/merge-queue.30s.sh" 2>&1)
 check "a tool from before status --json: one plain line saying it is too old"           '[[ "$out" == *"too old for the menu bar item"* ]]'
 check "the plugin is executable and carries SwiftBar's metadata"                       '[[ -x "$HERE/menubar/merge-queue.30s.sh" ]] && grep -q "<xbar.title>" "$HERE/menubar/merge-queue.30s.sh" && grep -q "swiftbar.refreshOnOpen" "$HERE/menubar/merge-queue.30s.sh"'
 
