@@ -79,6 +79,8 @@
         "site": {
           "//": "`paths` is an array of path prefixes. A path under one of them belongs to this lane.",
           "paths": ["site/"],
+          "//exclude": "`exclude` and `patterns` are gitignore-style globs. A lane does not claim a file its `exclude` matches, even under its prefix, and a `!` entry takes files back (the last matching entry decides): this lane refuses every Markdown file except the site's own content, which the site's build reads. The `docs` lane below claims the Markdown files this lane refuses.",
+          "exclude": ["*.md", "!site/content/**"],
           "setupWhen": "test -d node_modules",
           "setup": ["npm install"],
           "gate": ["npm run lint --workspace site", "npm run build --workspace site"],
@@ -94,6 +96,12 @@
           "gate": ["npm run typecheck --workspace app", "npm run test:unit --workspace app"],
           "reach": { "when": "bash scripts/lane-reach.sh", "gate": ["npm run test:unit --workspace app"] },
           "finalCheck": "npm run smoke --workspace app"
+        },
+        "docs": {
+          "//": "A lane can claim files by name with `patterns`, wherever they are: a change that is only to Markdown runs this lane's cheap gate and none of the others. `exclude` keeps out Markdown that something ships or reads (a folder of templates the app bundles, test fixtures). `local-merge-queue lanes monorepo README.md app/x.ts` prints the lane of each path. A lane with `patterns` cannot have `deploy`.",
+          "patterns": ["*.md"],
+          "exclude": ["app/templates/**", "test/**/fixtures/**", "site/content/**"],
+          "gate": ["bash scripts/docs-gate.sh"]
         },
         "other": {
           "//": "The string \"*\" takes every path no other lane claims. At most one lane may; a repo without one refuses an entry that changes an unclaimed path, naming the path.",

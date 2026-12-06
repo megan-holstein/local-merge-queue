@@ -409,13 +409,18 @@ function loadLanes (key, repo) {
   for (const [name, lane] of Object.entries(repo.lanes)) {
     if (!lane || typeof lane !== 'object' || Array.isArray(lane)) die(`repo "${key}": lane "${name}" must be an object`)
     const p = lane.paths
+    checkPatterns(key, name, lane)
     if (p === '*') {
       if (catchAll) die(`repo "${key}": lanes "${catchAll}" and "${name}" both take "*" — only one lane may`)
       catchAll = name
+      if (lane.patterns !== undefined) die(`repo "${key}": lane "${name}" takes "*", so it needs no "patterns"`)
+    } else if (p === undefined && lane.patterns !== undefined) {
+      // A lane may claim files by pattern alone.
     } else if (!(Array.isArray(p) && p.length && p.every(x => typeof x === 'string'))) {
-      die(`repo "${key}": lane "${name}" needs "paths", an array of path prefixes or the string "*"`)
+      die(`repo "${key}": lane "${name}" needs "paths", an array of path prefixes or the string "*" (or "patterns", an array of globs)`)
     }
     lanes[name] = finishLane({ ...lane })
+    if (lanes[name].paths === undefined) lanes[name].paths = []
     checkReach(key, name, lanes[name])
     checkGateModifies(key, name, lanes[name])
   }
@@ -461,16 +466,107 @@ function finishLane (lane) {
 // one lane, so a one-lane repo prints what it printed before lanes existed.
 function multiLane (repo) { return Object.keys(repo.lanes).length > 1 }
 
+// PATTERNS. A lane's `paths` are prefixes. Two optional keys add gitignore-style globs:
+//   `patterns`  files the lane also claims, wherever they are (`["*.md"]`);
+//   `exclude`   files the lane does not claim even where a prefix or a pattern says it does. An
+//               entry beginning with `!` takes files back; the LAST entry that matches a path
+//               decides, as in a .gitignore (`["*.md", "!templates/**"]`).
+// The syntax is .gitignore's: a pattern with a slash (other than a trailing one) is anchored at
+// the repository root and one without matches at any depth; `*` and `?` stop at a slash; `**`
+// crosses slashes (`a/**/b`, `**/b`, `a/**`); `[abc]` is a character class; a trailing slash
+// names a directory; `\` escapes. A pattern that matches a directory matches everything in it.
+// Unlike a .gitignore, a `!` may take back a file inside an excluded directory.
+function globSegment (seg) {
+  let re = ''
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i]
+    if (c === '*') { while (seg[i + 1] === '*') i++; re += '[^/]*' }
+    else if (c === '?') re += '[^/]'
+    else if (c === '[') {
+      const end = seg.indexOf(']', i + 2)
+      if (end < 0) re += '\\['
+      else {
+        let cls = seg.slice(i + 1, end)
+        if (cls[0] === '!') cls = '^' + cls.slice(1)
+        re += '[' + cls.replace(/\\/g, '\\\\') + ']'
+        i = end
+      }
+    } else if (c === '\\' && i + 1 < seg.length) re += seg[++i].replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
+    else re += c.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')
+  }
+  return re
+}
+function compileGlob (raw) {
+  let pat = raw.trim()
+  const negate = pat.startsWith('!')
+  if (negate) pat = pat.slice(1)
+  const dirOnly = pat.endsWith('/')
+  if (dirOnly) pat = pat.replace(/\/+$/, '')
+  const anchored = pat.includes('/')
+  pat = pat.replace(/^\/+/, '')
+  const segs = pat.split('/')
+  let re = anchored ? '^' : '^(?:.*/)?'
+  segs.forEach((seg, i) => {
+    const last = i === segs.length - 1
+    if (seg === '**') re += last ? '.+' : '(?:.*/)?'
+    else re += globSegment(seg) + (last ? '' : '/')
+  })
+  return { negate, dirOnly, re: new RegExp(re + '$') }
+}
+// Does one compiled pattern match the path, or a directory above it?
+function globMatches (g, p) {
+  if (!g.dirOnly && g.re.test(p)) return true
+  for (let i = p.indexOf('/'); i >= 0; i = p.indexOf('/', i + 1)) if (g.re.test(p.slice(0, i))) return true
+  return false
+}
+const compiledLanes = new WeakMap()
+function lanePatterns (lane) {
+  let c = compiledLanes.get(lane)
+  if (!c) {
+    c = { claim: (lane.patterns || []).map(compileGlob), exclude: (lane.exclude || []).map(compileGlob) }
+    compiledLanes.set(lane, c)
+  }
+  return c
+}
+function laneExcludes (lane, p) {
+  let out = false
+  for (const g of lanePatterns(lane).exclude) if (globMatches(g, p)) out = !g.negate
+  return out
+}
+// Does the lane claim this path by its prefixes or its patterns, exclusions applied? The "*"
+// lane claims nothing here: it is the fallback in `lanesForPath`.
+function laneClaims (lane, p) {
+  if (!(Array.isArray(lane.paths) && lane.paths.some(s => p.startsWith(s))) && !lanePatterns(lane).claim.some(g => globMatches(g, p))) return false
+  return !laneExcludes(lane, p)
+}
+
+function checkPatterns (key, name, lane) {
+  for (const k of ['patterns', 'exclude']) {
+    const v = lane[k]
+    if (v === undefined) continue
+    if (!(Array.isArray(v) && v.length && v.every(x => typeof x === 'string' && x.trim() && x.trim() !== '!'))) {
+      die(`repo "${key}": lane "${name}": "${k}" must be a non-empty array of glob patterns`)
+    }
+  }
+  if (lane.patterns && lane.patterns.some(x => x.trim().startsWith('!'))) {
+    die(`repo "${key}": lane "${name}": "patterns" claims files and takes no "!" entry — use "exclude" to take files out, and "!" there to take some back`)
+  }
+  if (lane.patterns && lane.deploy) {
+    die(`repo "${key}": lane "${name}" has "deploy" and "patterns": the deploy marker finds a lane's last commit by its path prefixes, which patterns do not give it — use "paths" prefixes for a lane that deploys`)
+  }
+}
+
 // The lanes one path belongs to, by the lanes' own rules: under `shared` it belongs to every
-// lane, under a lane's prefix to that lane, and any other path to the lane that takes "*".
+// lane, under a lane's prefix or matching one of its `patterns` (and not its `exclude`) to that
+// lane, and any other path to the lane that takes "*", unless that lane excludes it too.
 // A path that matches no lane at all (no "*" lane in the repo) belongs to none.
 function lanesForPath (repo, p) {
   const names = Object.keys(repo.lanes)
   if (repo.shared.some(s => p.startsWith(s))) return names
-  const owners = names.filter(n => Array.isArray(repo.lanes[n].paths) && repo.lanes[n].paths.some(s => p.startsWith(s)))
+  const owners = names.filter(n => laneClaims(repo.lanes[n], p))
   if (owners.length) return owners
   const catchAll = names.find(n => repo.lanes[n].paths === '*')
-  return catchAll ? [catchAll] : []
+  return catchAll && !laneExcludes(repo.lanes[catchAll], p) ? [catchAll] : []
 }
 
 // Which lanes does a branch touch? The paths its diff against the merge base
@@ -1944,7 +2040,7 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
     e.status = 'landed'
     removeEntry(e)
   }
-  return { landed: members, lanes: first.run.filter(n => !first.reached.includes(n)) }
+  return { landed: members, lanes: first.run.filter(n => !first.reached.includes(n)), gatedTree }
 }
 
 // ─── commands ───────────────────────────────────────────────────────────────
@@ -2771,6 +2867,18 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
 
   const landed = []
   const landedLanes = []              // lanes of every entry landed this run, for the final check
+  // The trees a lane's gate passed on this run: lane name -> Set of tree ids. The final check of a
+  // lane is skipped when the landed tip's tree is one of them, since it would check the very
+  // content the gate just passed (see "6." below). A lane whose gate has no steps never gated
+  // anything, so it is never recorded.
+  const gatedTrees = new Map()
+  const noteGated = (lanes, tree, entryLike) => {
+    for (const n of lanes) {
+      if ((entryLike.reached || []).includes(n) || !gateStepsFor(repo, entryLike, n).length) continue
+      if (!gatedTrees.has(n)) gatedTrees.set(n, new Set())
+      gatedTrees.get(n).add(tree)
+    }
+  }
   const simulated = new Set()          // dry-run only; the real queue is never written
   // Entries this run gives up on: the ones that stall during it, and the ones
   // `resume` finds unready. Only a multi-lane repo carries on past either; a
@@ -2855,6 +2963,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
               batchesRun.push(names)
               for (const e of res.landed) landed.push(e.branch)
               landedLanes.push(...res.lanes)
+              noteGated(res.lanes, res.gatedTree, { reached: [] })
               continue
             } catch (err) {
               for (const e of members) noBatch.add(e.branch)
@@ -3186,6 +3295,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
         //     gate's own, and is not "made since the gate". The binding above keeps the
         //     record from before the gate; cleanup uses this one.
         binding.after = statusLines(wt, { ignored: true })
+        noteGated(runLanes, git(['rev-parse', `${binding.sha}^{tree}`], wt), entry)
 
         // 3a. THE QUEUE MAY HAVE CHANGED DURING THE GATE, which takes minutes. An
         //     entry unapproved or dequeued in that time is not landed.
@@ -3359,6 +3469,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
               break
             }
             binding.after = statusLines(wt, { ignored: true })     // what the second gate left is the gate's too
+            noteGated(mv.touched.filter(n => !(mv.reachOnly || []).includes(n)), git(['rev-parse', `${m2}^{tree}`], repo.checkout), entry)
             if (withdrawn(entry)) { gitTry(['reset', '--hard', `origin/${repo.mainBranch}`], repo.checkout); gone = true; break }
           }
           push = gitTry(['push', 'origin', repo.mainBranch], repo.checkout)
@@ -3418,9 +3529,19 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
       const finalLanes = multiLane(repo)
         ? Object.keys(repo.lanes).filter(n => landedLanes.includes(n))
         : Object.keys(repo.lanes)
+      let tipTree
       for (const name of finalLanes) {
         const lane = repo.lanes[name]
         if (!lane.finalCheck || dryRun) continue
+        // NOTHING NEW TO CHECK: the tip is the very tree this lane's gate passed on this run (one
+        // entry, or a batch, merged without another commit changing it), so the final check would
+        // read the content the gate just passed. The trees differ whenever a later entry, a
+        // moved main or a lane the gate did not run changed what is at the tip, and then it runs.
+        if (tipTree === undefined) tipTree = gitTry(['rev-parse', `${repo.mainBranch}^{tree}`], repo.checkout).out || null
+        if (tipTree && gatedTrees.get(name)?.has(tipTree)) {
+          console.log(`\n${bold('final check')} ${dim('skipped')}${multiLane(repo) ? dim(` [lane ${name}]`) : ''}: ${dim(`the tip of ${repo.mainBranch} is tree ${tipTree}, the tree the gate passed on, so it would check nothing new`)}`)
+          continue
+        }
         console.log(`\n${bold('final check')} ${dim(lane.finalCheck)}`)
         const ok = await runGate(lane.finalCheck, repo.checkout, lane.gateEnv || {}, { timeoutMs: gateTimeoutMs(repo, name) })
         console.log(ok ? green('  final check passed')
@@ -3508,12 +3629,35 @@ ${bold('local-merge-queue')} — a local merge queue for git repositories
       Continue after a stall has been resolved in the worktree. Retries every
       stalled entry in queue order. The power check of ${bold('land')} applies.
   ${bold('local-merge-queue dequeue')} <branch>       Remove an entry; the branch is left untouched.
+  ${bold('local-merge-queue lanes')} <repo> [path…]
+      Print the lane or lanes each path belongs to under the repo's lane rules (paths from
+      stdin, one per line, when none are given). Reads the config only; changes nothing.
+      Exits 1 if any path belongs to no lane.
   ${bold('local-merge-queue menubar')} install | uninstall
       Link the SwiftBar plugin that shows the queue into SwiftBar's plugin folder, or
       remove that link. The item only shows; it never approves, lands or reorders.
 
 Full contract: ${path.join(HERE, 'README.md')}
 `)
+}
+
+// `local-merge-queue lanes <repo> [path…]`: which lane or lanes each path belongs to, by the
+// repo's own rules (prefixes, patterns, `shared`, the "*" lane). Paths come from the arguments,
+// or one per line from stdin. It reads the config and nothing else: no queue, no git, no lock.
+function cmdLanes (cfg, args) {
+  const key = args._[0]
+  if (!key) die('usage: local-merge-queue lanes <repo> [path…]   (paths one per line on stdin when none are given)')
+  const repo = repoOf(cfg, key)
+  let paths = args._.slice(1)
+  if (!paths.length) paths = fs.readFileSync(0, 'utf8').split('\n').map(l => l.trim()).filter(Boolean)
+  const width = Math.max(0, ...paths.map(p => p.length))
+  let unclaimed = 0
+  for (const p of paths) {
+    const owners = lanesForPath(repo, p)
+    if (!owners.length) unclaimed++
+    console.log(`${p.padEnd(width)}  ${owners.length ? owners.join(', ') : '(no lane — an entry that changes it is refused)'}`)
+  }
+  return unclaimed ? { refused: true } : undefined
 }
 
 // ─── argv ───────────────────────────────────────────────────────────────────
@@ -3547,7 +3691,8 @@ const commands = {
   land: cmdLand,
   resume: cmdResume,
   dequeue: cmdDequeue,
-  order: cmdOrder
+  order: cmdOrder,
+  lanes: cmdLanes
 }
 const fn = commands[cmd]
 if (!fn) { console.error(red(`local-merge-queue: unknown command "${cmd}"`)); cmdHelp(); process.exit(1) }

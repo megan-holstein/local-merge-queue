@@ -449,7 +449,15 @@ and minutes added to a gate are paid on every single landing.
 
 The **final check** runs once, in the primary checkout, after the whole batch has landed, and under the landing lock, so a second `land` cannot fast-forward that checkout beneath it.
 It reports rather than gates, because each entry already passed the gate on its own
-content. A repo whose full test sweep takes minutes puts the sweep in the gate, where a red
+content.
+
+**It is skipped when it would check nothing new.** The queue records, for each lane, the tree each of that lane's gates passed on during the run. When the tip of the main branch is one of them, the final check would read the very content the gate just passed, so it does not run, and `land` prints one line instead, naming the lane (in a repo with more than one) and the tree:
+
+```
+final check skipped [lane app]: the tip of main is tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904, the tree the gate passed on, so it would check nothing new
+```
+
+A single entry, or a batch gated once on its tip, lands on exactly the tree it was gated on, so its final check is skipped. It runs, as before, whenever the trees differ: a second entry landed after the lane's gate (an entry in another lane included), a main that moved under the gate and was merged again, or a lane that has no gate steps, which has nothing a final check could repeat. The comparison is per lane: a lane's final check is skipped only by that lane's own gate. A final check that does something its gate does not (a smoke test of the built app, a look at the deploy) belongs in a lane whose gate is empty, or its work is skipped whenever the tree is unchanged. A repo whose full test sweep takes minutes puts the sweep in the gate, where a red
 result stalls the entry and leaves `main` untouched, and keeps the final check to a fast
 tripwire. A failure there is a new task rather than a rollback, since `main` is already
 pushed by design, so that a stall never leaves landed work sitting unbacked-up on the
@@ -577,20 +585,42 @@ A repo declares lanes in its config entry. `repos.example.json` has a worked mon
 ```
 
 - `paths` is an array of path prefixes, or the string `"*"` for the lane that takes every path no other lane claims. At most one lane may be `"*"`; a repo without one is valid, and then `enqueue` and `land` refuse an entry that changes an unclaimed path, naming the path.
+- A lane may also claim or refuse files by glob, with `patterns` and `exclude`; see [Patterns: claiming files by name, and keeping them out of a lane](#patterns-claiming-files-by-name-and-keeping-them-out-of-a-lane).
 - A lane may carry `setupWhen`, `setup`, `gate`, `gateEnv`, `gateModifies`, `finalCheck`, `protectedPaths` and `deploy`, with the meanings those keys have at repo level. The deploy marker is per lane; see [Lanes and the deploy marker](#lanes-and-the-deploy-marker).
 - `shared` is a repo-level array of path prefixes that count as belonging to every lane.
 - `checkout`, `mainBranch` and `githubRepo` stay at repo level.
 - When a repo declares `lanes`, a repo-level `setupWhen`, `setup`, `gate`, `gateEnv`, `finalCheck`, `protectedPaths` or `deploy` is a config error. `loadConfig` names the key and exits, so there is one answer to which gate ran.
 
-`enqueue` and `land` compute an entry's lanes from `git diff --name-only` between the merge base of the main branch and the branch, and from nothing else. A path under a lane's prefix belongs to that lane, a path under `shared` belongs to every lane, and any other path belongs to the `"*"` lane. An entry whose diff is empty, such as a cleanup-only entry, has no lanes. The lanes come back in config order, once each. `enqueue` stores them on the entry, and `land` computes them again after the rebase and stores that answer, since resolving a conflict can touch a file the first diff never saw.
+`enqueue` and `land` compute an entry's lanes from `git diff --name-only` between the merge base of the main branch and the branch, and from nothing else. A path under a lane's prefix (or matching its `patterns`, and not its `exclude`) belongs to that lane, a path under `shared` belongs to every lane, and any other path belongs to the `"*"` lane. An entry whose diff is empty, such as a cleanup-only entry, has no lanes. The lanes come back in config order, once each. `enqueue` stores them on the entry, and `land` computes them again after the rebase and stores that answer, since resolving a conflict can touch a file the first diff never saw.
 
 For a repo with more than one lane, `status` prints the lanes after each branch name (`[site]`, `[app, site]`), and `land --dry-run` prints each entry's lanes and the gate steps of each lane. For a repo with one lane the brackets and the extra dry-run lines are left out.
+
+### Patterns: claiming files by name, and keeping them out of a lane
+
+Prefixes sort files by folder. A change that is only to Markdown, say, sits in every folder, and a lane that takes `"*"` would run its whole gate for a one-line edit to a README. Two optional keys on a lane sort by name instead, with the glob syntax of a `.gitignore`:
+
+```json
+"lanes": {
+  "docs": { "paths": ["docs/"], "patterns": ["*.md"], "exclude": ["templates/**", "test/**/fixtures/**"], "gate": ["bash tools/docs-gate.sh"] },
+  "site": { "paths": ["site/"], "exclude": ["*.md", "!site/content/**"], "gate": ["npm run build --workspace site"] },
+  "app":  { "paths": "*", "gate": ["npm test"] }
+}
+```
+
+- `patterns` is an array of globs the lane also claims, wherever the file is. A lane may have `patterns` and no `paths`. A `!` entry is refused here: this key only claims.
+- `exclude` is an array of globs the lane does not claim, even where one of its prefixes or patterns says it does. An entry that begins with `!` takes files back, and the last entry that matches a path decides, as in a `.gitignore`: `["*.md", "!site/content/**"]` refuses every Markdown file except those under `site/content/`. Unlike a `.gitignore`, a `!` may take back a file inside an excluded directory.
+- The `"*"` lane may carry `exclude` too. A file that the `"*"` lane excludes and no other lane claims belongs to no lane, and `enqueue` and `land` refuse an entry that changes it, naming the path, as they do for any unclaimed path.
+- A file an `exclude` removes from a lane falls to the other lanes that claim it, and if none does, to the `"*"` lane. Both rules are the existing ones: the lanes a path belongs to are all the lanes that claim it, or else the `"*"` lane. `shared` is unchanged and ignores `exclude`.
+- The syntax: a pattern with a slash in it (other than a trailing one) is anchored at the repository root, so `templates/**` is the top-level folder only; a pattern with no slash matches at any depth, so `*.md` is every Markdown file and `cache/` is a folder of that name anywhere. `*` and `?` stop at a slash, `**` crosses slashes (`lib/**/gen/*.js`, `**/fixtures/**`), `[abc]` is a character class, a trailing slash names a directory, a leading slash anchors, and `\` escapes. A pattern that matches a directory matches everything in it. Matching is case-sensitive.
+- A lane with `patterns` may not have `deploy`: the deploy marker finds a lane's last commit by its path prefixes. A lane with only an `exclude` may.
+
+To see how a repo's rules sort a list of files without enqueuing anything, run `local-merge-queue lanes <repo> [path…]` (paths one per line on stdin when none are given). It reads the config and nothing else, prints each path with its lane or lanes, and exits 1 if any path belongs to no lane.
 
 ### Setup, gate and final check, lane by lane
 
 For each lane an entry touches, in config order, `land` runs that lane's `setupWhen` probe and `setup` steps (skipping the steps when the probe passes, with the same environment variables as a repo-level setup), then that lane's `gate` steps with that lane's `gateEnv`. An entry under `shared` therefore runs every lane's setup and gate. The first step that fails stalls the entry, and in a repo with more than one lane the stall reason and the report name the lane: `gate failed after rebase in lane app`, `worktree setup failed in lane site: npm ci`.
 
-A lane's `finalCheck` runs once, at the end of the run, in the primary checkout, and only if an entry in that lane landed. An entry that stalls at its gate lands nothing, so its lane's final check does not run for it. `land` runs the final checks in config order.
+A lane's `finalCheck` runs once, at the end of the run, in the primary checkout, and only if an entry in that lane landed (and not when the tip is the tree that lane's gate passed on; see [The gate, and the final check](#the-gate-and-the-final-check)). An entry that stalls at its gate lands nothing, so its lane's final check does not run for it. `land` runs the final checks in config order.
 
 The check that makes a rebase conflict the owner's call reads every lane's `protectedPaths`, whichever lanes the entry touches, because protected content is the owner's whatever lane it sits in.
 

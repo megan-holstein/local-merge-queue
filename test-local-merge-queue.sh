@@ -895,7 +895,8 @@ check "--dry-run runs no gate"                               '[[ ! -e "$ROOT/lan
 # Corrupt the stored lanes of `only-a` and check the landing run trusts the diff.
 node -e 'const f=process.env.LOCAL_MERGE_QUEUE_STATE+"/queue.json";const fs=require("fs");const q=JSON.parse(fs.readFileSync(f));q.entries.forEach(e=>{if(e.branch!="only-a")e.status="enqueued"});q.entries.find(e=>e.branch=="only-a").lanes=["b"];fs.writeFileSync(f,JSON.stringify(q))'
 out=$($LOCAL_MERGE_QUEUE land m 2>&1)
-check "land recomputes the lanes after the rebase"           '[[ "$(grep -c . "$ROOT/lanes.log")" == 2 && "$(sed -n 1p "$ROOT/lanes.log")" == gate-a && "$(sed -n 2p "$ROOT/lanes.log")" == final-a ]]'
+# The final check of lane a is skipped: the tip is the very tree its gate passed on (see "final check · skipped" below).
+check "land recomputes the lanes after the rebase"           '[[ "$(grep -c . "$ROOT/lanes.log")" == 1 && "$(sed -n 1p "$ROOT/lanes.log")" == gate-a && "$out" == *"final check"*skipped*"[lane a]"* ]]'
 check "a lane's final check runs only when it landed"        '[[ "$(cat "$ROOT/lanes.log")" != *final-b* ]]'
 : > "$ROOT/lanes.log"
 $LOCAL_MERGE_QUEUE approve --all --repo m >/dev/null 2>&1
@@ -996,7 +997,7 @@ check "an entry in both lanes is held"                               '[[ ! -f "$
 check "a shared/ entry is held"                                      '[[ ! -f "$ROOT/srepo/shared/new.txt" && "$(sstatus via-shared)" == approved ]]'
 check "a cleanup-only entry is never held"                           '[[ "$(sstatus leftover)" == gone && ! -d "$ROOT/srepo-leftover" ]]'
 check "a lane's setup runs only for an entry in that lane"           '[[ "$(grep -c "^setup-b" "$SLOG")" == 2 && "$(grep -c "^setup-a" "$SLOG")" == 0 ]]'
-check "a lane's final check runs only when its lane landed"          'grep -qx final-b "$SLOG" && ! grep -q final-a "$SLOG"'
+check "a lane's final check is considered only when its lane landed (b's is skipped: its last gate passed on the tip)" '! grep -q final-a "$SLOG" && [[ "$out" == *skipped*"[lane b]"* && "$out" != *"[lane a]"* ]]'
 SREPORT="$LOCAL_MERGE_QUEUE_STATE/reports/s-a-conflict.md"
 check "the stall report names the lanes that stalled"                'grep -q "Lanes stalled:\*\* a$" "$SREPORT"'
 check "…and says entries in other lanes keep landing"                'grep -q "Entries in other lanes keep landing" "$SREPORT"'
@@ -1010,7 +1011,7 @@ out=$($LOCAL_MERGE_QUEUE land s 2>&1); rc=$?
 check "land says which lanes wait behind an earlier stall"           '[[ "$out" == *"lane a waits behind the stall on \"a-conflict\""* ]]'
 check "a gate failure in lane b stalls, exits 2, and names the lane" '[[ $rc == 2 && "$(sreason b-broken)" == "gate failed after rebase in lane b" ]]'
 check "…in the report as well"                                       'grep -q "gate failed after rebase in lane b" "$LOCAL_MERGE_QUEUE_STATE/reports/s-b-broken.md"'
-check "a lane gated but not landed runs no final check"              '[[ "$(grep -cx final-b "$SLOG")" == 1 ]]'
+check "a lane gated but not landed runs no final check"              '[[ "$(grep -cx final-b "$SLOG")" == 0 && "$(grep -cx final-a "$SLOG")" == 0 ]]'
 out=$($LOCAL_MERGE_QUEUE land s 2>&1); rc=$?
 check "land refuses with today's message when every lane is blocked" '[[ $rc == 1 && "$out" == *"s is stalled on \"a-conflict\" — resolve it, then: local-merge-queue resume s"* ]]'
 
@@ -1039,7 +1040,7 @@ check "the queue empties"                                            '[[ $(node 
 check "an entry touching both lanes runs both gates, in config order" '[[ "$(grep "^gate-. srepo-both$" "$SLOG" | tr "\n" " ")" == "gate-a srepo-both gate-b srepo-both " ]]'
 check "a shared/ path runs both gates, in config order"              '[[ "$(grep "^gate-. srepo-via-shared$" "$SLOG" | tr "\n" " ")" == "gate-a srepo-via-shared gate-b srepo-via-shared " ]]'
 check "a lane's setup runs when an entry in that lane lands"         'grep -qx "setup-a srepo-a-conflict" "$SLOG"'
-check "each lane that landed runs its final check once"              '[[ "$(grep -cx final-a "$SLOG")" == 1 && "$(grep -cx final-b "$SLOG")" == 1 ]]'
+check "each lane that landed has its final check considered once: both gated the tip's tree, so both are skipped" '[[ "$(grep -cx final-a "$SLOG")" == 0 && "$(grep -cx final-b "$SLOG")" == 0 && "$(grep -c "final check.*skipped.*\[lane a\]" <<<"$out")" == 1 && "$(grep -c "final check.*skipped.*\[lane b\]" <<<"$out")" == 1 ]]'
 
 echo
 echo "── lanes: the deploy marker and the settle are per lane ─────────────"
@@ -1607,7 +1608,7 @@ check "…with all three files on main, and origin matching"       '[[ -f g-1.tx
 check "…and every worktree and branch cleaned up"                '[[ ! -d "$ROOT/brepo-g-1" && ! -d "$ROOT/brepo-g-3" ]] && ! git rev-parse --verify -q refs/heads/g-2 >/dev/null && ! git -C "$ROOT/borigin.git" rev-parse --verify -q refs/heads/g-3 >/dev/null'
 check "…the output says which entries were gated together, and that they landed in one push" '[[ "$out" == *"gated together in one batch, landed in one push: g-1, g-2, g-3"* && "$out" == *"landed 3 entries on main in one push"* ]]'
 check "…and says the intermediate merges were not gated on their own" '[[ "$out" == *"final tree was gated once"*"not gated on their own"* ]]'
-check "…and the final check ran once"                            '[[ "$(grep -c "final check passed" <<<"$out")" == 1 ]]'
+check "…and the final check, which would read the tree the batch's gate passed on, was skipped" '[[ "$(grep -c "final check passed" <<<"$out")" == 0 && "$(grep -c "final check.*skipped" <<<"$out")" == 1 ]]'
 check "…and the queue is empty"                                  '[[ "$(qinfo)" == "" ]]'
 check "the batch changed exactly the three files, and nothing else" '[[ "$(git -C "$ROOT/brepo" diff --name-only "$o_before" main | tr "\n" " ")" == "g-1.txt g-2.txt g-3.txt " ]]'
 check "the batch left no mark behind on the queue"               '! grep -q "\"batch\"" "$LOCAL_MERGE_QUEUE_STATE/queue.json"'
@@ -2316,7 +2317,7 @@ out=$(gtimeout 120 $LOCAL_MERGE_QUEUE land c5 2>&1); rc=$?
 check "a hung setup step is ended and stalls the entry, saying it was the setup"          '[[ $rc == 2 && "$out" == *"worktree setup timed out"* && ! -e "$LOCAL_MERGE_QUEUE_STATE/locks/c5" ]]'
 $LOCAL_MERGE_QUEUE dequeue sets --repo c5 >/dev/null 2>&1
 # A hung final check is ended and reported; the run still ends.
-r3_config c5 '"gateTimeoutMinutes": 0.03, "gate": ["true"], "finalCheck": "sleep 60"'
+r3_config c5 '"gateTimeoutMinutes": 0.03, "gate": [], "finalCheck": "sleep 60"'
 r3_branch c5 fin fin.txt=1
 r3_queue c5 fin
 out=$(gtimeout 120 $LOCAL_MERGE_QUEUE land c5 2>&1); rc=$?
@@ -2337,8 +2338,10 @@ cat > "$ROOT/c6-final.sh" <<'SH'
 [ -d "$LOCAL_MERGE_QUEUE_STATE/locks/c6" ] && echo held > "$ROOT/c6-final-under-lock"
 exit 0
 SH
-r3_config c6 "\"gate\": [\"$(r3_gate_step c6)\"], \"finalCheck\": \"bash $ROOT/c6-final.sh\", \"knownRed\": [{\"suite\": \"test/x.test.mjs\", \"issue\": \"o/r#1\", \"expires\": \"$soon\"}]"
-r3_branch c6 kr kr.txt=1
+# Lane y has a final check and no gate steps, so its final check always runs (a gated lane's is skipped
+# when the tip is the tree the gate passed on); the entry touches both lanes, and lane x's gate is the one held.
+r3_config c6 "\"lanes\": {\"x\": {\"paths\": [\"a/\"], \"gate\": [\"$(r3_gate_step c6)\"]}, \"y\": {\"paths\": \"*\", \"finalCheck\": \"bash $ROOT/c6-final.sh\"}}, \"knownRed\": [{\"suite\": \"test/x.test.mjs\", \"issue\": \"o/r#1\", \"expires\": \"$soon\"}]"
+r3_branch c6 kr kr.txt=1 a/kr.txt=1
 r3_queue c6 kr
 r3_hold c6; : > "$ROOT/c6-gate.log"
 $LOCAL_MERGE_QUEUE land c6 > "$ROOT/c6-land.out" 2>&1 &
@@ -3346,6 +3349,113 @@ check "uninstall removes the link and the exclude line, and git still sees no ch
 export PATH="$MB_SAVED_PATH"; unset LOCAL_MERGE_QUEUE_TODAY
 cd "$ROOT/repo"
 # MENUBAR-END
+
+# PATTERNS-BEGIN
+echo
+echo "── lanes · patterns: a lane claims files by glob, and keeps out files its prefix would claim ──"
+r3_init pt
+r3_config pt '"lanes": {
+  "docs": { "paths": ["a/"], "patterns": ["*.md"], "exclude": ["templates/**", "a/fixtures/**", "b/content/**"], "gate": ["true"] },
+  "site": { "paths": ["b/"], "exclude": ["*.md", "!b/content/**"], "gate": ["true"] },
+  "gen":  { "patterns": ["lib/**/gen/*.js", "?.cfg", "[xy].lock", "/rooted.txt", "cache/"], "gate": ["true"] },
+  "app":  { "paths": "*", "exclude": ["*.log"], "gate": ["true"] }
+}'
+lane_of () { $LOCAL_MERGE_QUEUE lanes pt "$1" 2>&1 | sed -E 's/^[^ ]+ +//'; }
+check "a pattern with no slash matches at the root"                              '[[ "$(lane_of README.md)" == docs ]]'
+check "…and at any depth"                                                        '[[ "$(lane_of other/deep/x.md)" == docs ]]'
+check "a pattern's lane claims a file under another lane's prefix when that lane excludes it" '[[ "$(lane_of b/x.md)" == docs ]]'
+check "a file under a lane's prefix that no exclude touches stays in the lane"   '[[ "$(lane_of b/x.ts)" == site ]]'
+check "a ! entry in exclude takes a file back (the last matching entry decides)" '[[ "$(lane_of b/content/post.md)" == site ]]'
+check "a directory the pattern lane excludes goes to the * lane instead"         '[[ "$(lane_of templates/t.md)" == app ]]'
+check "an exclude removes a file the lane's prefix and pattern both claim"        '[[ "$(lane_of a/fixtures/y.md)" == app && "$(lane_of a/z.txt)" == docs ]]'
+check "*.md does not match .mdx"                                                 '[[ "$(lane_of x.mdx)" == app ]]'
+check "a pattern that matches a directory matches everything in it"              '[[ "$(lane_of foo.md/inner.txt)" == docs ]]'
+check "** in the middle crosses zero or more directories"                        '[[ "$(lane_of lib/gen/x.js)" == gen && "$(lane_of lib/q/r/gen/x.js)" == gen ]]'
+check "* stops at a slash"                                                       '[[ "$(lane_of lib/gen/sub/x.js)" == app ]]'
+check "? and [..] match one character"                                           '[[ "$(lane_of dir/a.cfg)" == gen && "$(lane_of ab.cfg)" == app && "$(lane_of x.lock)" == gen && "$(lane_of z.lock)" == app ]]'
+check "a leading slash anchors a pattern at the root"                            '[[ "$(lane_of rooted.txt)" == gen && "$(lane_of sub/rooted.txt)" == app ]]'
+check "a trailing slash names a directory, at any depth"                         '[[ "$(lane_of cache/k.bin)" == gen && "$(lane_of deep/cache/k.bin)" == gen && "$(lane_of cache)" == app ]]'
+out=$($LOCAL_MERGE_QUEUE lanes pt x.log b/y.log 2>&1); rc=$?
+check "the * lane can exclude too, and a file no lane claims is named and exits 1" '[[ $rc == 1 && "$out" == *"x.log"*"no lane"* ]]'
+out=$(printf 'README.md\nb/x.ts\n' | $LOCAL_MERGE_QUEUE lanes pt 2>&1)
+check "paths come from stdin when none are given"                                '[[ "$out" == *"README.md"*docs* && "$out" == *"b/x.ts"*site* ]]'
+out=$($LOCAL_MERGE_QUEUE lanes 2>&1); rc=$?
+check "lanes with no repo prints its usage"                                      '[[ $rc != 0 && "$out" == *"usage: local-merge-queue lanes"* ]]'
+
+# an entry's lanes come from the same rule, at enqueue
+r3_branch pt readme README.md=hi
+r3_branch pt mixed README.md=hi b/x.ts=1 templates/t.md=2
+r3_branch pt content b/content/post.md=hi
+r3_queue pt readme mixed content
+pt_lanes () { node -e 'const q=JSON.parse(require("fs").readFileSync(process.env.LOCAL_MERGE_QUEUE_STATE+"/queue.json"));console.log(JSON.stringify(q.entries.find(e=>e.branch==process.argv[1]).lanes))' "$1"; }
+check "a Markdown-only entry is in the docs lane alone"                          '[[ "$(pt_lanes readme)" == "[\"docs\"]" ]]'
+check "an entry that also changes code and a template is in each lane's list"    '[[ "$(pt_lanes mixed)" == "[\"docs\",\"site\",\"app\"]" ]]'
+check "a re-claimed file puts its entry in the lane that took it back"           '[[ "$(pt_lanes content)" == "[\"site\"]" ]]'
+out=$($LOCAL_MERGE_QUEUE land pt --dry-run 2>&1)
+check "--dry-run for a Markdown-only entry shows the docs gate and no other"     '[[ "$out" == *"lanes: [docs]"* && "$out" == *"gate [docs]: true"* ]]'
+
+echo
+echo "── lanes · pattern keys are validated ────────────────────────────────────"
+pt_bad () {  # the lane's JSON members, and the text the refusal must contain
+  printf '{ "repos": { "m": { "checkout": "%s", "lanes": { "x": { %s }, "y": { "paths": "*" } } } } }\n' "$ROOT/pt" "$1" > "$ROOT/pt-bad.json"
+  out=$(LOCAL_MERGE_QUEUE_CONFIG="$ROOT/pt-bad.json" $LOCAL_MERGE_QUEUE status 2>&1); rc=$?
+}
+pt_bad '"paths": ["a/"], "patterns": ["!x"]';          check "\"!\" in patterns is refused, pointing at exclude" '[[ $rc != 0 && "$out" == *"takes no \"!\" entry"* ]]'
+pt_bad '"paths": ["a/"], "exclude": []';               check "an empty exclude is refused"                       '[[ $rc != 0 && "$out" == *"\"exclude\" must be a non-empty array of glob patterns"* ]]'
+pt_bad '"paths": ["a/"], "exclude": [1]';              check "a non-string pattern is refused"                   '[[ $rc != 0 && "$out" == *"\"exclude\" must be"* ]]'
+pt_bad '"patterns": ["*.md"], "deploy": {"skipMarker": "[skip]"}'; check "deploy with patterns is refused, naming why" '[[ $rc != 0 && "$out" == *"\"deploy\" and \"patterns\""* ]]'
+pt_bad '"gate": ["true"]';                             check "a lane with neither paths nor patterns is refused" '[[ $rc != 0 && "$out" == *"needs \"paths\""* ]]'
+pt_bad '"paths": "*", "patterns": ["*.md"]';           check "a * lane with patterns is refused"                 '[[ $rc != 0 && ( "$out" == *"takes \"*\""* || "$out" == *"both take"* ) ]]'
+pt_bad '"patterns": ["*.md"]';                         check "a lane with patterns and no paths is accepted"     '[[ $rc == 0 ]]'
+
+echo
+echo "── final check · skipped when the tip is the tree the gate passed on, run when it is not ──"
+r3_init fc
+r3_config fc '"lanes": {
+  "a": { "paths": ["a/"], "gate": ["echo gate-a >> $ROOT/fc.log"], "finalCheck": "echo final-a >> $ROOT/fc.log" },
+  "b": { "paths": ["b/"], "gate": ["echo gate-b >> $ROOT/fc.log"], "finalCheck": "echo final-b >> $ROOT/fc.log" },
+  "o": { "paths": "*", "finalCheck": "echo final-o >> $ROOT/fc.log" }
+}'
+: > "$ROOT/fc.log"
+r3_branch fc one a/one.txt=1
+r3_queue fc one
+out=$($LOCAL_MERGE_QUEUE land fc 2>&1)
+tree=$(git -C "$ROOT/fc" rev-parse 'main^{tree}')
+check "one entry: its gate ran and its final check did not"                       '[[ "$(cat "$ROOT/fc.log")" == gate-a ]]'
+check "…and one line says so, with the tree id"                                   '[[ "$out" == *"final check"*skipped*"[lane a]"*"$tree"* && "$(grep -c "final check.*skipped" <<<"$out")" == 1 ]]'
+check "…and the tip of main has the tree the line names"                          '[[ "$tree" == "$(git -C "$ROOT/fc-origin.git" rev-parse "main^{tree}")" ]]'
+
+: > "$ROOT/fc.log"
+r3_branch fc two a/two.txt=1
+r3_branch fc three b/three.txt=1
+r3_queue fc two three
+out=$($LOCAL_MERGE_QUEUE land fc 2>&1)
+check "two entries in two lanes: the first lane's final check runs (the tip holds the second's change)" '[[ "$(grep -c final-a "$ROOT/fc.log")" == 1 ]]'
+check "…and the second lane's, whose gate passed on the tip, is skipped"          '[[ "$(grep -c final-b "$ROOT/fc.log")" == 0 && "$out" == *"[lane b]"*"$(git -C "$ROOT/fc" rev-parse "main^{tree}")"* ]]'
+
+: > "$ROOT/fc.log"
+r3_branch fc four other/four.txt=1
+r3_queue fc four
+out=$($LOCAL_MERGE_QUEUE land fc 2>&1)
+check "a lane whose gate has no steps always runs its final check"                '[[ "$(cat "$ROOT/fc.log")" == final-o && "$out" != *skipped* ]]'
+
+# a one-lane repository, landed one at a time and then in a batch
+r3_init fs
+r3_config fs '"gate": ["echo gate >> $ROOT/fs.log"], "finalCheck": "echo final >> $ROOT/fs.log"'
+: > "$ROOT/fs.log"
+r3_branch fs s1 s1.txt=1
+r3_queue fs s1
+out=$($LOCAL_MERGE_QUEUE land fs 2>&1)
+check "a one-lane repository skips the final check the same way, without a lane name" '[[ "$(cat "$ROOT/fs.log")" == gate && "$out" == *"final check"*skipped*"$(git -C "$ROOT/fs" rev-parse "main^{tree}")"* && "$out" != *"[lane"* ]]'
+
+: > "$ROOT/fs.log"
+r3_branch fs s2 s2.txt=1
+r3_branch fs s3 s3.txt=1
+r3_queue fs s2 s3
+out=$($LOCAL_MERGE_QUEUE land fs --batch 2>&1)
+check "a batch gated once on its tip skips the final check, naming that tree"      '[[ "$(cat "$ROOT/fs.log")" == gate && "$out" == *"landed in one push"* && "$out" == *"skipped"*"$(git -C "$ROOT/fs" rev-parse "main^{tree}")"* ]]'
+
+# PATTERNS-END
 
 echo
 echo "════════════════════════════════════════════════════════════════"
