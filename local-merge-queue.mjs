@@ -364,6 +364,11 @@ function checkBatch (key, repo) {
   // batches (relative paths, e.g. ["node_modules"]). `lockfiles`: the files whose
   // change means the kept directories cannot be trusted (default: the usual
   // lockfile names at the root and beside each kept directory).
+  // `mixLanes`: true lets entries that share no lane join one batch (the batch gates the union of
+  // their lanes once). Absent or false, an entry joins only when it shares a lane with the batch.
+  if (b.mixLanes !== undefined && typeof b.mixLanes !== 'boolean') {
+    die(`repo "${key}": batch.mixLanes must be true or false`)
+  }
   for (const k of ['keep', 'lockfiles']) {
     const v = b[k]
     if (v === undefined) continue
@@ -1723,14 +1728,18 @@ ${behind} If this branch should leave the queue instead, \`local-merge-queue deq
 //   1. Form the batch: the next approved entries of the repo in queue order, up to
 //      `max`, stopping at the first entry that is not eligible, is --no-rebase, is
 //      already contained in main, carries merge commits a rebase would flatten, or
-//      does not carry the same lanes (and reached lanes) as the first.
+//      shares no lane with the entries before it (unless the repo's `batch.mixLanes`
+//      is true).
 //   2. Build the candidate in a worktree of its own, on a detached HEAD: each entry
 //      is rebased onto the previous result (or left as it is when it already
 //      contains it, as `land` always does), its scaffolding removed, and merged
 //      --no-ff. No branch moves, and nothing is pushed.
-//   3. Gate the candidate's tip once: each of the batch's lanes' setup and gate,
-//      each gate once. Because every entry carries the same lanes, no entry waits
-//      on a gate of a lane it does not carry.
+//   3. Gate the candidate's tip once: the setup and gate of each lane in the UNION of
+//      the entries' lanes, each gate once. A lane that any entry changes runs its full
+//      gate; a lane that every entry carrying it only reached runs its reach gate. An
+//      entry therefore can wait on the gate of a lane it does not carry, which is why
+//      entries join only when they share a lane with the batch (or `mixLanes` is on):
+//      the lane they share is the one whose gate is worth paying once.
 //   4. Green: the entries land through the ordinary path, one after another, with
 //      their gate skipped, each checked against the tree the batch gated.
 //      Red, a conflict, or any error: nothing was pushed, the candidate is
@@ -1743,11 +1752,32 @@ class BatchFailure extends Error {
   constructor (message, published = []) { super(message); this.published = published }
 }
 
-// The label a batch groups by: the lanes an entry carries, `~` marking one it only
-// reached. A one-lane repo has one label for everything.
+// The lanes an entry carries as a batch sees them, `~` marking one it only reached. A one-lane
+// repo has the one lane for every entry.
 function batchKeyOf (repo, names, reached) {
   const run = laneNamesFor(repo, { lanes: names, reached })
   return { run, reached, key: laneLabels({ lanes: run, reached }).join(',') }
+}
+
+// The lanes a batch gates: the union of its entries' lanes, in config order. A lane is gated in
+// full when any entry carries it in full, and with its reach gate only when every entry that
+// carries it only reached it. `brought` says which entries carry each lane, for the dry run.
+// `parts` is [{ branch, run, reached }], one per entry in batch order.
+function batchUnion (repo, parts) {
+  const run = Object.keys(repo.lanes).filter(n => parts.some(p => p.run.includes(n)))
+  const reached = run.filter(n => parts.every(p => !p.run.includes(n) || p.reached.includes(n)))
+  const brought = {}
+  for (const n of run) brought[n] = parts.filter(p => p.run.includes(n)).map(p => ({ branch: p.branch, reached: p.reached.includes(n) }))
+  return { run, reached, brought, key: laneLabels({ lanes: run, reached }).join(',') }
+}
+
+// May an entry carrying `run` join a batch whose lanes so far are `have`? Yes when it shares a
+// lane with them (by name, a lane only reached counting as that lane), or the repo says lanes may
+// mix. Two entries that carry no lane (an empty diff) join each other, as they always did.
+function batchJoins (repo, have, run) {
+  if (!multiLane(repo) || repo.batch?.mixLanes) return true
+  if (!have.length && !run.length) return true
+  return run.some(n => have.includes(n))
 }
 
 // Why this entry cannot join a batch, or null. `tip` is what the entry would be
@@ -1762,14 +1792,15 @@ function batchBlocker (repo, e, tip) {
   return null
 }
 
-// The entries a batch starting at `first` would hold, in queue order, or null.
-// Reads the queue and the branches, and writes nothing, so a dry run can ask.
+// The entries a batch starting at `first` would hold, in queue order, or null. The array carries
+// `parts`, each entry's lanes as read now. Reads the queue and the branches, and writes nothing,
+// so a dry run can ask.
 function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGated, max }) {
   if (first.status !== 'approved' || noBatch.has(first.branch) || preGated.has(first.branch)) return null
   const queued = new Map(q.entries.map(e => [`${e.repo}:${e.branch}`, e]))
   const sim = new Set(simulated)
   const members = []
-  let groupKey = null
+  const parts = []
   for (let i = q.entries.indexOf(first); i < q.entries.length && members.length < max; i++) {
     const e = q.entries[i]
     if (e.repo !== key) continue
@@ -1778,27 +1809,22 @@ function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGat
       if (!eligible(cfg, e, key, { queued, simulated: sim, resuming: false, held, quiet: true })) break
     }
     if (batchBlocker(repo, e, repo.mainBranch)) break
-    let k = ''
+    let k = { run: Object.keys(repo.lanes), reached: [] }
     if (multiLane(repo)) {
       try {
         const found = {}
         const names = lanesOf(repo, repo.checkout, e.branch, found, { fail: m => { throw new Error(m) } })
-        k = batchKeyOf(repo, names, found.reached).key
+        k = batchKeyOf(repo, names, found.reached)
       } catch { break }
     }
-    if (members.length && k !== groupKey) break
-    groupKey = k
+    if (members.length && !batchJoins(repo, batchUnion(repo, parts).run, k.run)) break
     members.push(e)
+    parts.push({ branch: e.branch, run: k.run, reached: k.reached })
     sim.add(e.branch)
   }
-  return members.length >= 2 ? members : null
-}
-
-// The gate steps of a batch, lane by lane, for the dry run and the announcement.
-function batchGatePlan (repo, members) {
-  const found = {}
-  const names = multiLane(repo) ? lanesOf(repo, repo.checkout, members[0].branch, found, { fail: m => { throw new Error(m) } }) : Object.keys(repo.lanes)
-  return batchKeyOf(repo, names, found.reached || [])
+  if (members.length < 2) return null
+  members.parts = parts
+  return members
 }
 
 // The git floor for batching. The batch's tests were written against git 2.38 and
@@ -1916,7 +1942,12 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   const nohooks = ['-c', 'core.hooksPath=/dev/null']
   const must = (args, what) => { const r = gitTry([...nohooks, ...args], bw); if (!r.ok) throw new BatchFailure(`${what}: ${r.err || r.out}`); return r }
   const sim = new Set(names)
-  let first = null
+  // Each entry's lanes as `formBatch` read them. The merge commit of an entry carries a lane's deploy
+  // marker when a later entry holds that lane, so the later entries' lanes are needed before they are
+  // rebased; they are checked against the rebased branches below, and a difference fails the batch.
+  const pre = new Map((members.parts || []).map(p => [p.branch, p]))
+  const parts = []                     // each entry's lanes on its rebased branch, in batch order
+  const markerAsks = []                // [{ i, lane, later }]: what each merge's marker decision assumed
   for (let i = 0; i < members.length; i++) {
     const e = members[i]
     const tip = git(['rev-parse', 'HEAD'], bw)
@@ -1939,8 +1970,8 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
       const laneNames = lanesOf(repo, bw, git(['rev-parse', 'HEAD'], bw), found, { base: tip, fail: m => { throw new BatchFailure(m) } })
       k = batchKeyOf(repo, laneNames, found.reached)
     }
-    if (first && k.key !== first.key) throw new BatchFailure(`${e.branch} carries other lanes than ${members[0].branch}`)
-    first ||= k
+    if (parts.length && !batchJoins(repo, batchUnion(repo, parts).run, k.run)) throw new BatchFailure(`${e.branch} shares no lane with the entries before it once rebased`)
+    parts.push({ branch: e.branch, run: k.run, reached: k.reached })
     // The scaffolding goes before the gate sees it, here as in `land`.
     if (fs.existsSync(path.join(bw, 'BRANCH.md'))) {
       must(['rm', '-q', 'BRANCH.md'], 'could not remove BRANCH.md')
@@ -1949,19 +1980,29 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
     info.get(e.branch).rebasedTip = git(['rev-parse', 'HEAD'], bw)
     must(['checkout', '--detach', tip], 'could not return to the candidate tip')
     // The merge commit as `land` writes it: the note, and the deploy marker of each lane the entry
-    // changed when another entry follows it that shares the lane.
+    // changed (its own lanes, not the batch's) when another entry follows it that holds the lane,
+    // in this batch or behind it in the queue.
     const markers = []
-    for (const n of first.run.filter(n => repo.lanes[n].deploy?.skipMarker && !first.reached.includes(n))) {
+    for (const n of k.run.filter(n => repo.lanes[n].deploy?.skipMarker && !k.reached.includes(n))) {
       const marker = repo.lanes[n].deploy.skipMarker
-      const more = i < members.length - 1 || moreEligibleAfter(cfg, key, e, { queue: null, simulated: sim, resuming: false, held, lane: n })
+      const later = members.slice(i + 1).some(m => (pre.get(m.branch)?.run ?? Object.keys(repo.lanes)).includes(n))
+      markerAsks.push({ i, lane: n, later })
+      const more = later || moreEligibleAfter(cfg, key, e, { queue: null, simulated: sim, resuming: false, held, lane: n })
       if (more && !markers.includes(marker)) markers.push(marker)
     }
     const msg = `Merge ${e.branch}${e.note ? ` — ${e.note}` : ''}${markers.map(m => ` ${m}`).join('')}`
     const mg = gitTry([...nohooks, 'merge', '--no-ff', '-m', msg, info.get(e.branch).rebasedTip], bw)
     if (!mg.ok) { gitTry(['merge', '--abort'], bw); throw new BatchFailure(`${e.branch} does not merge onto the entries before it: ${mg.err || mg.out}`) }
   }
+  // The markers were decided from the later entries' lanes as read before the rebase; a rebase that
+  // changed what an entry carries would make a merge carry the wrong marker, so it fails the batch.
+  for (const a of markerAsks) {
+    if (parts.slice(a.i + 1).some(p => p.run.includes(a.lane)) !== a.later) throw new BatchFailure(`the lanes of an entry changed when it was rebased, so the deploy marker of lane ${a.lane} on ${members[a.i].branch}'s merge would be wrong`)
+  }
+  const union = batchUnion(repo, parts)
   const candidate = git(['rev-parse', 'HEAD'], bw)
   const gatedTree = git(['rev-parse', 'HEAD^{tree}'], bw)
+  if (multiLane(repo)) console.log(dim(`  lanes gated once: ${union.run.map(n => `${n} (${union.brought[n].map(b => `${b.branch}${b.reached ? '~' : ''}`).join(', ')})`).join('; ')}`))
   console.log(dim(`  batch candidate built on ${base.slice(0, 9)}: ${names.join(', ')} (${candidate.slice(0, 9)})`))
   onBuilt(names)                       // `status` shows the batch for as long as the gate runs
 
@@ -1975,12 +2016,12 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
       ? '  the batch worktree has not been set up yet — setting it up'
       : '  the repository\'s lockfiles differ from the last setup of the batch worktree — setting it up again'))
   }
-  // ONE GATE, on the tip, for the lanes the entries share.
-  const setup = await ensureWorktreeSetup(repo, bw, first.run, { force: changed })
+  // ONE GATE, on the tip, for the union of the entries' lanes.
+  const setup = await ensureWorktreeSetup(repo, bw, union.run, { force: changed })
   if (!setup.ok) throw new BatchFailure(`worktree setup ${setup.timedOut ? `timed out after ${fmtMinutes(setup.timeoutMs / 60000)}` : 'failed'}${multiLane(repo) ? ` in lane ${setup.lane}` : ''}: ${setup.failed}`)
   writeJSON(batchMetaPath(repo), { lockfiles: hash })
-  for (const name of first.run) {
-    for (const step of gateStepsFor(repo, { reached: first.reached }, name)) {
+  for (const name of union.run) {
+    for (const step of gateStepsFor(repo, { reached: union.reached }, name)) {
       console.log(dim(`  gate: ${step}`))
       if (!await runGate(step, bw, repo.lanes[name].gateEnv || {}, { timeoutMs: gateTimeoutMs(repo, name) })) {
         throw new BatchFailure(`the gate${multiLane(repo) ? ` of lane ${name}` : ''} ${gateTimedOut ? `timed out after ${fmtMinutes(gateTimeoutMs(repo, name) / 60000)}` : 'failed'} on the candidate: ${step}`)
@@ -2048,7 +2089,7 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
     e.status = 'landed'
     removeEntry(e)
   }
-  return { landed: members, lanes: first.run.filter(n => !first.reached.includes(n)), gatedTree }
+  return { landed: members, lanes: union.run.filter(n => !union.reached.includes(n)), gatedTree }
 }
 
 // ─── commands ───────────────────────────────────────────────────────────────
@@ -2956,10 +2997,14 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
           const names = members.map(e => e.branch)
           if (dryRun) {
             console.log(`\n${bold('batch')} ${names.length} entries gated together, one gate run: ${names.join(', ')}`)
-            const plan = batchGatePlan(repo, members)
+            const plan = batchUnion(repo, members.parts)
             for (const n of plan.run) {
               const steps = gateStepsFor(repo, { reached: plan.reached }, n)
-              console.log(dim(`  gate [${n}]: ${steps.length ? steps.join(' && ') : '(no steps)'}`))
+              // Which entries brought the lane: the ones that change it, and the ones that only reach it.
+              const from = multiLane(repo)
+                ? `   <- ${plan.brought[n].map(b => `${b.branch}${b.reached ? '~' : ''}`).join(', ')}`
+                : ''
+              console.log(dim(`  gate [${n}]: ${steps.length ? steps.join(' && ') : '(no steps)'}${from}`))
             }
             for (const e of members) preGated.set(e.branch, { names })
           } else {
