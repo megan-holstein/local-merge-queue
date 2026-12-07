@@ -1824,12 +1824,12 @@ bq ur-1; bq ur-2; bapprove ur-1 ur-2
 dry=$($LOCAL_MERGE_QUEUE land b --dry-run 2>&1)
 check "--dry-run: a lane one entry changes and the other reaches is gated in full" '[[ "$dry" == *"gate [app]: echo gate-app-full"*"<- ur-1~, ur-2"* ]]'
 out=$($LOCAL_MERGE_QUEUE land b 2>&1)
-check "…the full gate of the lane runs once, and its reach gate not at all" '[[ "$(grep -c gate-app-full "$BLOG")" == 1 && "$(grep -c gate-app-reach "$BLOG")" == 0 && "$(grep -c gate-site "$BLOG")" == 1 && "$out" == *"landed in one push: ur-1, ur-2"* ]]'
+check "…the full gate of the lane runs once, and its reach gate not at all" '[[ "$out" == *"app (ur-1~, ur-2)"* && "$(grep -c gate-app-full "$BLOG")" == 1 && "$(grep -c gate-app-reach "$BLOG")" == 0 && "$(grep -c gate-site "$BLOG")" == 1 && "$out" == *"landed in one push: ur-1, ur-2"* ]]'
 bb uv-1 site/uv-1.txt=1; bb uv-2 site/uv-2.txt=2
 bq uv-1; bq uv-2; bapprove uv-1 uv-2
 : > "$BLOG"
 out=$($LOCAL_MERGE_QUEUE land b 2>&1)
-check "a lane every entry only reaches runs its reach gate once"  '[[ "$out" == *"landed in one push: uv-1, uv-2"* && "$out" == *"app~ (uv-1, uv-2)"* && "$(grep -c gate-app-reach "$BLOG")" == 1 && "$(grep -c gate-app-full "$BLOG")" == 0 && "$(grep -c gate-site "$BLOG")" == 1 ]]'
+check "a lane every entry only reaches runs its reach gate once"  '[[ "$out" == *"landed in one push: uv-1, uv-2"* && "$out" == *"app (uv-1~, uv-2~)"* && "$(grep -c gate-app-reach "$BLOG")" == 1 && "$(grep -c gate-app-full "$BLOG")" == 0 && "$(grep -c gate-site "$BLOG")" == 1 ]]'
 
 # The deploy marker is decided per entry and per lane, not from the batch's lanes: an [a, b] entry
 # followed by an [a] entry carries a's marker (an entry behind it holds a) and not b's (none does).
@@ -1852,6 +1852,65 @@ usub () { git -C "$ROOT/brepo" log main --format=%s | grep -m1 -E "^Merge $1( |\
 check "[a, b] then [a] batch: one gate each for a and b"          '[[ "$out" == *"landed in one push: ud-1, ud-2"* && "$(cat "$BLOG" | tr "\n" " ")" == "gate-a gate-b " ]]'
 check "…the first merge carries a's marker and not b's, the last carries none" '[[ "$(usub ud-1)" == *"[skip-a]"* && "$(usub ud-1)" != *"[skip-b]"* && "$(usub ud-2)" != *"[skip-"* ]]'
 check "…and no redeploy commit was needed"                        '[[ -z "$(git -C "$ROOT/brepo" log main --format=%s --grep="^Redeploy")" ]]'
+
+# The other order: an [a] entry then an [a, b] entry. The first merge carries a's marker (an entry behind it
+# holds a), the last carries none, and b builds once, at the last merge.
+bb ue-1 a/ue-1.txt=1; bb ue-2 a/ue-2.txt=2 b/ue-2.txt=2
+bq ue-1; bq ue-2; bapprove ue-1 ue-2
+: > "$BLOG"
+out=$($LOCAL_MERGE_QUEUE land b 2>&1)
+check "[a] then [a, b] batch: one gate each for a and b"          '[[ "$out" == *"landed in one push: ue-1, ue-2"* && "$(cat "$BLOG" | tr "\n" " ")" == "gate-a gate-b " ]]'
+check "…the first merge carries a's marker and not b's, the last carries none" '[[ "$(usub ue-1)" == *"[skip-a]"* && "$(usub ue-1)" != *"[skip-b]"* && "$(usub ue-2)" != *"[skip-"* ]]'
+check "…and no redeploy commit was needed"                        '[[ -z "$(git -C "$ROOT/brepo" log main --format=%s --grep="^Redeploy")" ]]'
+
+# THE TWO GUARDS AFTER THE REBASE. The batch is formed from the lanes each entry carries before it is
+# rebased, and the rebase can change them: an entry whose change another entry already makes loses that
+# part of its diff. A batch whose lanes then no longer fit what it was formed on fails before anything is
+# gated or pushed, and the entries land one at a time.
+first_push_is_single () {  # $1 = main before the run, $2 = pushes to main before the run: the first push was one entry's merge on that main, not a candidate
+  local first; first=$(sed -n "$(($2 + 1))p" "$ROOT/main-pushes.log")
+  [[ -n "$first" && "$(git -C "$ROOT/borigin.git" rev-parse "$first^")" == "$1" ]]
+}
+# 1. Lanes read after the rebase share no lane with the batch. gj-1 changes b/same.txt; gj-2 makes the same
+#    change and adds a/gj-2.txt, so it is [a, b] when the batch forms (it shares b) and [a] once it is rebased.
+write_ul_config '{ "max": 5 }'
+bb gj-1 b/same.txt=X; bb gj-2 b/same.txt=X a/gj-2.txt=2
+bq gj-1; bq gj-2; bapprove gj-1 gj-2
+dry=$($LOCAL_MERGE_QUEUE land b --dry-run 2>&1)
+check "the pair forms a batch before the rebase (they share lane b)" '[[ "$dry" == *"2 entries gated together, one gate run: gj-1, gj-2"* ]]'
+: > "$BLOG"
+mbefore=$(git -C "$ROOT/brepo" rev-parse main); pbefore=$(main_pushes)
+out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
+cd "$ROOT/brepo"
+check "an entry whose lanes share nothing once rebased fails the batch, naming it" '[[ "$out" == *"BATCH FAILED: gj-2 shares no lane with the entries before it once rebased"* && "$out" == *"Falling back to landing gj-1, gj-2 one at a time"* ]]'
+check "…nothing was gated or pushed for the batch: its remote branches were not rewritten and main was first pushed by gj-1 alone" '[[ "$out" != *"already carry"*"rebased tip"* && "$out" != *"landed 2 entries on main in one push"* && "$(main_pushes)" == $((pbefore + 2)) ]] && first_push_is_single "$mbefore" "$pbefore"'
+check "…then both land one at a time, each gated on its own lanes (b, then a)" '[[ $rc == 0 && "$(qinfo)" == "" && -f b/same.txt && -f a/gj-2.txt && "$(cat "$BLOG" | tr "\n" " ")" == "gate-b gate-a " ]]'
+
+# 2. The deploy marker would be wrong. gm-1 changes a/same.txt and b/gm-1.txt; gm-2 makes the same change to
+#    a/same.txt and adds b/gm-2.txt. Before the rebase gm-2 holds lane a, so gm-1's merge would carry a's
+#    marker; once rebased gm-2 no longer changes a, and the marker would leave a undeployed.
+cat > "$ROOT/b-repos.json" <<JSON
+{ "repos": { "b": {
+  "checkout": "$ROOT/brepo",
+  "batch": { "max": 5 },
+  "lanes": {
+    "a":    { "paths": ["a/"], "gate": ["echo gate-a >> $BLOG"], "deploy": { "skipMarker": "[skip-a]" } },
+    "b":    { "paths": ["b/"], "gate": ["echo gate-b >> $BLOG"] },
+    "rest": { "paths": "*" }
+  }
+} } }
+JSON
+bb gm-1 a/same.txt=X b/gm-1.txt=1; bb gm-2 a/same.txt=X b/gm-2.txt=2
+bq gm-1; bq gm-2; bapprove gm-1 gm-2
+dry=$($LOCAL_MERGE_QUEUE land b --dry-run 2>&1)
+check "the pair forms a batch before the rebase (they share lanes a and b)" '[[ "$dry" == *"2 entries gated together, one gate run: gm-1, gm-2"* ]]'
+: > "$BLOG"
+mbefore=$(git -C "$ROOT/brepo" rev-parse main); pbefore=$(main_pushes)
+out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
+cd "$ROOT/brepo"
+check "lanes that would change a deploy marker once rebased fail the batch, naming the lane and the merge" '[[ "$out" == *"BATCH FAILED: the lanes of an entry changed when it was rebased, so the deploy marker of lane a on gm-1"*"would be wrong"* && "$out" == *"Falling back to landing gm-1, gm-2 one at a time"* ]]'
+check "…nothing was gated or pushed for the batch: main was first pushed by gm-1 alone" '[[ "$out" != *"already carry"*"rebased tip"* && "$out" != *"landed 2 entries on main in one push"* ]] && first_push_is_single "$mbefore" "$pbefore"'
+check "…then both land one at a time (the candidate's gate never ran)" '[[ "$(qinfo)" == "" && -f a/same.txt && -f b/gm-1.txt && -f b/gm-2.txt && "$(cat "$BLOG" | tr "\n" " ")" == "gate-a gate-b gate-b " ]]'
 
 echo
 echo "── the locks: owned by a token, created whole, never broken under a live holder ──"

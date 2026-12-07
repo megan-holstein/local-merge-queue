@@ -2002,7 +2002,7 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   const union = batchUnion(repo, parts)
   const candidate = git(['rev-parse', 'HEAD'], bw)
   const gatedTree = git(['rev-parse', 'HEAD^{tree}'], bw)
-  if (multiLane(repo)) console.log(dim(`  lanes gated once: ${union.run.map(n => `${n}${union.reached.includes(n) ? '~' : ''} (${union.brought[n].map(b => b.branch).join(', ')})`).join('; ')}`))
+  if (multiLane(repo)) console.log(dim(`  lanes gated once: ${union.run.map(n => `${n} (${union.brought[n].map(b => `${b.branch}${b.reached ? '~' : ''}`).join(', ')})`).join('; ')}`))
   console.log(dim(`  batch candidate built on ${base.slice(0, 9)}: ${names.join(', ')} (${candidate.slice(0, 9)})`))
   onBuilt(names)                       // `status` shows the batch for as long as the gate runs
 
