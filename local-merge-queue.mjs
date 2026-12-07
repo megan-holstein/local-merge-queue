@@ -206,7 +206,15 @@ function runGate (cmd, cwd, env = {}, { timeoutMs = 0 } = {}) {
     // killed gate runs (a fallback, a stall report): the promise never settles and the
     // signal handler ends the process.
     if (signalled) return
-    const child = spawn('bash', ['-lc', cmd], { cwd, stdio: 'inherit', env: { ...process.env, ...env }, detached: true })
+    // The gate runs at a low CPU priority (nice 15, as agent-test runs every agent's
+    // command), so the person using the machine keeps a responsive desktop while a
+    // full test suite runs; when nothing else wants the CPU the gate still uses all of
+    // it. `nice` execs bash, so the child's pid and process group are bash's own.
+    // LOCAL_MERGE_QUEUE_GATE_NICE=0 runs the gate at normal priority.
+    const nice = String(process.env.LOCAL_MERGE_QUEUE_GATE_NICE ?? '15')
+    const child = nice === '0'
+      ? spawn('bash', ['-lc', cmd], { cwd, stdio: 'inherit', env: { ...process.env, ...env }, detached: true })
+      : spawn('nice', ['-n', nice, 'bash', '-lc', cmd], { cwd, stdio: 'inherit', env: { ...process.env, ...env }, detached: true })
     gateGroups.add(child.pid)
     noteGateGroup(child.pid)
     let timedOut = false
