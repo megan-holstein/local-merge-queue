@@ -1307,14 +1307,14 @@ kbranch () {
   (cd "$ROOT/krepo-$1" && $LOCAL_MERGE_QUEUE enqueue >/dev/null 2>&1)
   $LOCAL_MERGE_QUEUE approve "$1" --repo k >/dev/null 2>&1
 }
-write_kr '[{"suite":"test/sync-first-push-resume.test.mjs","issue":"megan-holstein/proselon#1700","expires":"2026-11-25","why":"storage-epic-2 is fixing it"}]'
+write_kr '[{"suite":"test/example-suite.test.mjs","issue":"megan-holstein/proselon#1700","expires":"2026-11-25","why":"storage-epic-2 is fixing it"}]'
 kbranch kr1
 out=$($LOCAL_MERGE_QUEUE land k --dry-run 2>&1)
-check "a dry run prints the entry, its issue, its expiry and the days left"            '[[ "$out" == *"test/sync-first-push-resume.test.mjs — megan-holstein/proselon#1700, expires 2026-11-25 (7 days)"* ]]'
+check "a dry run prints the entry, its issue, its expiry and the days left"            '[[ "$out" == *"test/example-suite.test.mjs — megan-holstein/proselon#1700, expires 2026-11-25 (7 days)"* ]]'
 check "a dry run writes nothing for the gate to read"                                   '[[ ! -e "$LOCAL_MERGE_QUEUE_STATE/known-red/k.tsv" ]]'
 out=$($LOCAL_MERGE_QUEUE land k 2>&1); rc=$?
 check "the land prints the list at the start and again at the end"                      '[[ $rc == 0 && "$(grep -c "known red" <<<"$out")" == 2 ]]'
-check "the gate step sees the honored entries through \$LOCAL_MERGE_QUEUE_KNOWN_RED"   '[[ "$out" == *"KR_FILE=$ROOT/kr-state/known-red/k.tsv"* && "$out" == *$'"'"'test/sync-first-push-resume.test.mjs\tmegan-holstein/proselon#1700\t2026-11-25'"'"'* ]]'
+check "the gate step sees the honored entries through \$LOCAL_MERGE_QUEUE_KNOWN_RED"   '[[ "$out" == *"KR_FILE=$ROOT/kr-state/known-red/k.tsv"* && "$out" == *$'"'"'test/example-suite.test.mjs\tmegan-holstein/proselon#1700\t2026-11-25'"'"'* ]]'
 
 # Every state that is not honored is printed, and the gate sees none of them.
 write_kr '[{"suite":"test/old.test.mjs","issue":"o/r#1","expires":"2026-11-10"},{"suite":"test/page-write.test.mjs","issue":"o/r#2","expires":"2026-11-20"},{"suite":"test/far.test.mjs","issue":"o/r#3","expires":"2027-03-01"},{"suite":"test/noissue.test.mjs","expires":"2026-11-20"}]'

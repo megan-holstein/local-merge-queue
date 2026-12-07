@@ -651,7 +651,7 @@ A gate that runs a whole test sweep before the merge stalls an entry on any red 
 ```json
 "knownRedRefuse": "test/data-safety.txt",
 "knownRed": [
-  { "suite": "test/sync-first-push-resume.test.mjs", "issue": "owner/repo#1700", "expires": "2026-11-25", "why": "one clause" }
+  { "suite": "test/example-suite.test.mjs", "issue": "owner/repo#1700", "expires": "2026-11-25", "why": "one clause" }
 ]
 ```
 
