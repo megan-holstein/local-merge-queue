@@ -3629,6 +3629,12 @@ r3_queue fs s2 s3
 out=$($LOCAL_MERGE_QUEUE land fs --batch 2>&1)
 check "a batch gated once on its tip skips the final check, naming that tree"      '[[ "$(cat "$ROOT/fs.log")" == gate && "$out" == *"landed in one push"* && "$out" == *"skipped"*"$(git -C "$ROOT/fs" rev-parse "main^{tree}")"* ]]'
 
+# A help flag after a command only prints help: `resume --help` once started a real landing.
+out="$($LOCAL_MERGE_QUEUE resume --help 2>&1)"; rc=$?
+check "resume --help prints help and lands nothing"                         '[[ $rc == 0 && "$out" == *"local merge queue"* && "$out" != *"fetching"* ]]'
+out="$($LOCAL_MERGE_QUEUE land demo -h 2>&1)"; rc=$?
+check "land -h prints help and lands nothing"                               '[[ $rc == 0 && "$out" == *"local merge queue"* && "$out" != *"fetching"* ]]'
+
 # PATTERNS-END
 
 echo

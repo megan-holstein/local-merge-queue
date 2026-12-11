@@ -3730,7 +3730,8 @@ function parseArgs (argv) {
 const [, , cmd, ...rest] = process.argv
 const args = parseArgs(rest)
 
-if (!cmd || cmd === 'help' || cmd === '--help') { cmdHelp(); process.exit(0) }
+// A help flag after any command prints help and does nothing else: `land --help` and `resume --help` used to land for real.
+if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h' || rest.includes('--help') || rest.includes('-h')) { cmdHelp(); process.exit(0) }
 
 if (cmd === 'status' && args['--json']) cmdStatusJson(args)
 if (cmd === 'menubar') cmdMenubar(args)               // needs no configuration: it links a file
