@@ -328,10 +328,20 @@ function loadConfig () {
     repo.checkout = real(expand(repo.checkout))
     repo.mainBranch ||= 'main'
     repo.lanes = loadLanes(key, repo)
+    checkHoldBack(key, repo)
     checkBatch(key, repo)
     checkTimeout(key, repo)
   }
   return cfg
+}
+
+// `holdBack`: long-lived branches whose own commits may not land on this entry's `mainBranch` yet
+// (see `heldBackProblem`). A repo-level key, never a lane's.
+function checkHoldBack (key, repo) {
+  repo.holdBack ??= []
+  const v = repo.holdBack
+  if (!Array.isArray(v) || !v.every(x => typeof x === 'string' && x)) die(`repo "${key}": "holdBack" must be an array of branch names`)
+  if (v.includes(repo.mainBranch)) die(`repo "${key}": "holdBack" names "${repo.mainBranch}", the branch this entry lands on`)
 }
 
 // `gateTimeoutMinutes`: how long one setup step, gate step or final check may run, at repo
@@ -1154,10 +1164,64 @@ function releaseLock (key) {
 function prFor (repo, branch, extraArgs = []) {
   if (!repo.githubRepo) return null
   const r = spawnSync('gh', ['pr', 'list', '-R', repo.githubRepo, '--head', branch,
-                             '--json', 'number,state,isDraft', '--limit', '1', ...extraArgs],
+                             '--json', 'number,state,isDraft,baseRefName', '--limit', '1', ...extraArgs],
                       { encoding: 'utf8' })
   if (r.status !== 0) return null
   try { return (JSON.parse(r.stdout || '[]'))[0] || null } catch { return null }
+}
+
+// ─── does the branch belong on this entry's main branch? ─────────────────────
+
+/**
+ * A REPOSITORY MAY HAVE TWO LONG-LIVED BRANCHES, EACH WITH A CONFIG ENTRY OF ITS OWN, and a branch
+ * cut from one must not land on the other. The entry is guessed from the primary checkout, so a
+ * branch meant for the second line is enqueued on the first unless `--repo` says otherwise. The
+ * queue then used to rebase it there and merge it, with everything the second line holds.
+ *
+ * Two independent checks, asked at enqueue and again when a run picks the entry up:
+ * - `baseProblem`: the pull request's base is this entry's `mainBranch`, or the branch of another
+ *   entry in this queue whose own base leads there (a stack).
+ * - `heldBackProblem`: the branch carries no commit of a branch the config holds back. It reads git
+ *   and not the pull request, so it catches a pull request opened against the wrong base as well.
+ */
+function baseProblem (cfg, repo, base, entries) {
+  if (!repo.githubRepo) return null
+  if (!base) return 'the base of its pull request could not be read, so nothing says it belongs here'
+  const seen = new Set()
+  for (let b = base; b && !seen.has(b); b = entries.find(e => e.repo === repo.key && e.branch === b)?.base) {
+    if (b === repo.mainBranch) return null
+    seen.add(b)
+  }
+  const other = Object.values(cfg.repos).find(r => r !== repo && r.githubRepo === repo.githubRepo && r.mainBranch === base)
+  return `its pull request targets "${base}", and ${repo.key} lands on "${repo.mainBranch}"` + (other
+    ? `. ${other.key} lands on "${base}": local-merge-queue enqueue --repo ${other.key}`
+    : `. If "${base}" is a branch this one is stacked on, enqueue "${base}" first`)
+}
+
+// Does the branch carry a commit that is on a held-back branch and not on `mainBranch`? Every commit
+// the two share is an ancestor of one of their merge bases, so the answer is whether each merge base
+// is on `mainBranch` already. A branch origin does not have holds nothing back. A commit that was
+// rebased or cherry-picked is another commit, and this does not see it.
+function heldBackProblem (repo, branch, { fetch = true } = {}) {
+  if (!repo.holdBack.length) return null
+  if (fetch) gitTry(['fetch', 'origin'], repo.checkout)         // a failure ends the landing at its own fetch
+  for (const h of repo.holdBack) {
+    const ref = `refs/remotes/origin/${h}`
+    if (!gitTry(['rev-parse', '--verify', '-q', ref], repo.checkout).ok) continue
+    const bases = gitTry(['merge-base', '--all', ref, branch], repo.checkout).out.split('\n').filter(Boolean)
+    if (bases.some(b => !gitTry(['merge-base', '--is-ancestor', b, `refs/remotes/origin/${repo.mainBranch}`], repo.checkout).ok)) {
+      return `it carries commits of "${h}", which the config of ${repo.key} holds back from "${repo.mainBranch}" (holdBack)`
+    }
+  }
+  return null
+}
+
+// Both checks for an entry a run is about to land. A branch already on `mainBranch` needs only its
+// cleanup. Where no open pull request can be read, the base recorded at enqueue answers.
+function targetProblem (cfg, repo, entry, entries, opts) {
+  if (gitTry(['merge-base', '--is-ancestor', entry.branch, `origin/${repo.mainBranch}`], repo.checkout).ok) return null
+  const base = repo.githubRepo ? prFor(repo, entry.branch)?.baseRefName || entry.base : null
+  return baseProblem(cfg, repo, base, entries) || heldBackProblem(repo, entry.branch, opts)
 }
 
 // Wait, briefly, for GitHub to register the PR as merged. Returns true once it
@@ -2122,6 +2186,7 @@ function cmdEnqueue (cfg, args) {
   // exists; whether it is draft is deliberately not policed, because "not ready
   // to land" is a judgement the person approving it makes, not this tool.
   let prNumber = null
+  let prBase = null
   if (repo.githubRepo) {
     const pr = prFor(repo, branch)
     if (!pr) {
@@ -2135,7 +2200,10 @@ function cmdEnqueue (cfg, args) {
     }
     console.log(dim(`  pull request: #${pr.number}${pr.isDraft ? ' (draft)' : ''}`))
     prNumber = pr.number
+    prBase = pr.baseRefName
   }
+  const misplaced = baseProblem(cfg, repo, prBase, loadQueue().entries) || heldBackProblem(repo, branch)
+  if (misplaced) die(`"${branch}" is not enqueued on ${repo.key}: ${misplaced}`)
 
   const found = {}
   const lanes = lanesOf(repo, worktree, branch, found)
@@ -2148,7 +2216,7 @@ function cmdEnqueue (cfg, args) {
       existing.worktree = worktree
       existing.lanes = lanes
       existing.reached = found.reached
-      if (prNumber) existing.pr = prNumber
+      if (prNumber) { existing.pr = prNumber; existing.base = prBase }
       if (args['--note']) existing.note = args['--note']
       if (args['--after']) existing.after = args['--after']
       if (args['--no-rebase']) existing.noRebase = true
@@ -2162,7 +2230,7 @@ function cmdEnqueue (cfg, args) {
       after: args['--after'] || null,
       lanes,
       reached: found.reached,
-      ...(prNumber ? { pr: prNumber } : {}),
+      ...(prNumber ? { pr: prNumber, base: prBase } : {}),
       ...(args['--no-rebase'] ? { noRebase: true } : {}),
       status: 'enqueued',                 // enqueued → approved (the owner's word) → landed
       enqueued: nowISO()
@@ -2934,7 +3002,8 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
   // one-lane repo still ends the run at the first, as it always has, because
   // every entry behind a stall there shares its one lane.
   const held = new Set()
-  let refused = false                  // `resume` found a stalled entry unready
+  let refused = false                  // `resume` found a stalled entry unready, or an entry belongs on another branch
+  const targetOk = new Set()           // entries whose target this run has checked (see `targetProblem`)
   // Batched landing (see `runBatch`): in a dry run, the entries it would gate
   // together; the entries a failed batch sent back to one-at-a-time landing; and
   // the batches this run landed.
@@ -2982,6 +3051,16 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
     while (true) {
       const q2 = loadQueue()
       const queued = new Map(q2.entries.map(e => [`${e.repo}:${e.branch}`, e]))
+      // An entry that belongs on another branch is refused before anything reads it as landable, a
+      // batch included. It keeps its status and its place, and the entries behind it go on.
+      for (const e of q2.entries) {
+        if (targetOk.has(e.branch) || !eligible(cfg, e, key, { queued, simulated, resuming, held, quiet: true })) continue
+        const problem = targetProblem(cfg, repo, e, q2.entries, { fetch: !dryRun })
+        if (!problem) { targetOk.add(e.branch); continue }
+        console.error(red(`\n  NOT LANDED — ${e.branch}: ${problem}`))
+        held.add(e.branch)
+        refused = true
+      }
       const entry = q2.entries.find(e => eligible(cfg, e, key, { queued, simulated, resuming, held }))
       if (!entry) break
 

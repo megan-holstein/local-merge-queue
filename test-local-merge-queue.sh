@@ -744,7 +744,7 @@ for a in "$@"; do
   prev="$a"
 done
 if [[ "$1 $2" == "pr list" ]]; then
-  if [[ -n "$head" ]]; then echo '[{"number":90,"state":"MERGED","isDraft":false}]'
+  if [[ -n "$head" ]]; then echo '[{"number":90,"state":"MERGED","isDraft":false,"baseRefName":"main"}]'
   elif [[ -n "$base" ]]; then echo '[{"number":91,"headRefName":"stacked-on-it"}]'
   else echo '[]'; fi
   exit 0
@@ -782,7 +782,7 @@ check "the remote branch went"           '! git -C "$ROOT/origin.git" rev-parse 
 cat > "$ROOT/bin/gh" <<'STUB'
 #!/bin/bash
 head=""; for a in "$@"; do [[ "$prev" == "--head" ]] && head="$a"; prev="$a"; done
-if [[ "$1 $2" == "pr list" && -n "$head" ]]; then echo '[{"number":92,"state":"MERGED","isDraft":false}]'; exit 0; fi
+if [[ "$1 $2" == "pr list" && -n "$head" ]]; then echo '[{"number":92,"state":"MERGED","isDraft":false,"baseRefName":"main"}]'; exit 0; fi
 [[ "$1 $2" == "pr list" ]] && { echo "gh: could not query" >&2; exit 1; }
 exit 1
 STUB
@@ -3279,7 +3279,7 @@ MB_SAVED_PATH="$PATH"
 mkdir -p "$ROOT/mb-bin"
 cat > "$ROOT/mb-bin/gh" <<'STUB'
 #!/bin/bash
-[[ "$1 $2" == "pr list" ]] && { echo '[{"number":77,"state":"OPEN","isDraft":true}]'; exit 0; }
+[[ "$1 $2" == "pr list" ]] && { echo '[{"number":77,"state":"OPEN","isDraft":true,"baseRefName":"main"}]'; exit 0; }
 exit 1
 STUB
 chmod +x "$ROOT/mb-bin/gh"
@@ -3636,6 +3636,127 @@ out="$($LOCAL_MERGE_QUEUE land demo -h 2>&1)"; rc=$?
 check "land -h prints help and lands nothing"                               '[[ $rc == 0 && "$out" == *"local merge queue"* && "$out" != *"fetching"* ]]'
 
 # PATTERNS-END
+
+# TARGET-BEGIN
+echo
+echo "════ two long-lived branches of one repository ══════════════════════"
+# A repository can have a second line (`next`) with an entry of its own, whose checkout is a worktree
+# of the first. The entry is guessed from the primary checkout, so a branch cut from `next` is
+# enqueued on `main`'s entry unless --repo says otherwise, and used to land there. gh is a stand-in
+# that answers from $TG/prs, one "<head> <number> <base>" per line.
+r3_env tg
+TG="$ROOT/tg"; mkdir -p "$TG/bin"; TG_SAVED_PATH="$PATH"; export TG
+cat > "$TG/bin/gh" <<'STUB'
+#!/bin/bash
+head=""; base=""; state=""; prev=""
+for a in "$@"; do case "$prev" in --head) head="$a" ;; --base) base="$a" ;; --state) state="$a" ;; esac; prev="$a"; done
+[[ -f "$TG/down" ]] && { echo "gh: offline" >&2; exit 1; }
+if [[ "$1 $2" == "pr list" && -n "$head" ]]; then
+  st=OPEN; [[ "$state" == all ]] && st=MERGED
+  awk -v h="$head" -v st="$st" 'BEGIN{printf "["} $1==h {printf "{\"number\":%s,\"state\":\"%s\",\"isDraft\":false,\"baseRefName\":\"%s\"}", $2, st, $3} END{print "]"}' "$TG/prs"
+elif [[ "$1 $2" == "pr list" ]]; then
+  awk -v b="$base" 'BEGIN{printf "["} $3==b {printf "%s{\"number\":%s,\"headRefName\":\"%s\"}", (n++ ? "," : ""), $2, $1} END{print "]"}' "$TG/prs"
+elif [[ "$1 $2" == "pr edit" ]]; then
+  awk -v n="$3" -v b="$base" '$2==n {$3=b} {print}' "$TG/prs" > "$TG/prs.new" && mv "$TG/prs.new" "$TG/prs"
+fi
+STUB
+chmod +x "$TG/bin/gh"; export PATH="$TG/bin:$PATH"; : > "$TG/prs"
+git init -q --bare "$TG/origin.git"; git init -q -b main "$TG/repo"
+git -C "$TG/repo" config user.email t@t.t; git -C "$TG/repo" config user.name T
+git -C "$TG/repo" remote add origin "$TG/origin.git"
+echo base > "$TG/repo/base.txt"; git -C "$TG/repo" add -A; git -C "$TG/repo" commit -qm base; git -C "$TG/repo" push -qu origin main
+git -C "$TG/repo" worktree add -q -b next "$TG/repo-next" main 2>/dev/null
+git -C "$TG/repo-next" commit -q --allow-empty -m "the next line starts here"; git -C "$TG/repo-next" push -qu origin next
+tg_config () { # <extra keys of main's entry>
+  cat > "$LOCAL_MERGE_QUEUE_CONFIG" <<JSON
+{ "repos": {
+  "tg": { "checkout": "$TG/repo", "mainBranch": "main", "githubRepo": "acme/tg"${1:+, $1}, "gate": ["test -f base.txt"] },
+  "tg-next": { "checkout": "$TG/repo-next", "mainBranch": "next", "githubRepo": "acme/tg", "gate": ["test -f base.txt"] }
+} }
+JSON
+}
+tg_n=0
+tg_branch () { # <name> <cut from> <base of the pull request>
+  git -C "$TG/repo" worktree add -q -b "$1" "$TG/repo-$1" "origin/$2" 2>/dev/null
+  echo "$1" > "$TG/repo-$1/$1.txt"; git -C "$TG/repo-$1" add -A; git -C "$TG/repo-$1" commit -qm "$1"; git -C "$TG/repo-$1" push -qu origin "$1" 2>/dev/null
+  tg_n=$((tg_n+1)); echo "$1 $tg_n $3" >> "$TG/prs"
+}
+tg_on () { git -C "$TG/origin.git" cat-file -e "$1:$2.txt" 2>/dev/null; }     # <long-lived branch> <branch that landed>
+tg_entries () { [[ -f "$LOCAL_MERGE_QUEUE_STATE/queue.json" ]] && node -e 'console.log(JSON.parse(require("fs").readFileSync(process.env.LOCAL_MERGE_QUEUE_STATE+"/queue.json")).entries.map(e=>e.repo+"/"+e.branch+":"+e.status).join())'; }
+cd "$TG/repo"
+
+tg_config
+tg_branch wrong next next
+out=$(cd "$TG/repo-wrong" && $LOCAL_MERGE_QUEUE enqueue 2>&1); rc=$?
+check "a branch whose pull request targets another branch is refused at enqueue"  '[[ $rc == 1 && "$out" == *"targets \"next\", and tg lands on \"main\""* && "$(tg_entries)" == "" ]]'
+check "…and the refusal names the entry that lands there"                         '[[ "$out" == *"enqueue --repo tg-next"* ]]'
+out=$(cd "$TG/repo-wrong" && $LOCAL_MERGE_QUEUE enqueue --repo tg-next 2>&1)
+check "…which accepts it"                                                         '[[ "$(tg_entries)" == "tg-next/wrong:enqueued" ]]'
+$LOCAL_MERGE_QUEUE approve wrong --repo tg-next >/dev/null 2>&1; out=$($LOCAL_MERGE_QUEUE land tg-next 2>&1); rc=$?
+check "…and lands it on the second branch, and not on the first"                  '[[ $rc == 0 ]] && tg_on next wrong && ! tg_on main wrong'
+check "…leaving the second entry's checkout, a worktree, in place"                '[[ -d "$TG/repo-next" && "$(git -C "$TG/repo-next" rev-parse --abbrev-ref HEAD)" == next ]]'
+
+tg_branch lower main main; tg_branch upper lower lower
+out=$(cd "$TG/repo-upper" && $LOCAL_MERGE_QUEUE enqueue 2>&1)
+check "a stacked branch is refused while the branch under it is not queued"       '[[ "$out" == *"enqueue \"lower\" first"* && "$(tg_entries)" == "" ]]'
+(cd "$TG/repo-lower" && $LOCAL_MERGE_QUEUE enqueue; cd "$TG/repo-upper" && $LOCAL_MERGE_QUEUE enqueue) >/dev/null 2>&1
+$LOCAL_MERGE_QUEUE approve --all --repo tg >/dev/null 2>&1; out=$($LOCAL_MERGE_QUEUE land tg 2>&1)
+check "…and lands behind it once it is"                                           'tg_on main lower && tg_on main upper'
+
+# The base moves after the enqueue, and an entry from before the check existed carries none.
+tg_branch moved main main; tg_branch fine main main
+(cd "$TG/repo-moved" && $LOCAL_MERGE_QUEUE enqueue; cd "$TG/repo-fine" && $LOCAL_MERGE_QUEUE enqueue) >/dev/null 2>&1
+$LOCAL_MERGE_QUEUE approve --all --repo tg >/dev/null 2>&1
+sed -i.bak 's/^\(moved [0-9]*\) main$/\1 next/' "$TG/prs"
+out=$($LOCAL_MERGE_QUEUE land tg --dry-run 2>&1); rc=$?
+check "a dry run says an entry would be refused, and exits 1"                     '[[ $rc == 1 && "$out" == *"NOT LANDED — moved"* ]]'
+out=$($LOCAL_MERGE_QUEUE land tg --batch 2>&1); rc=$?
+check "an entry whose base changed after the enqueue does not land, a batched run included" '[[ $rc == 1 && "$out" == *"NOT LANDED — moved"* ]] && ! tg_on main moved'
+check "…keeps its place and its approval, and the entry behind it lands"          '[[ "$(tg_entries)" == "tg/moved:approved" ]] && tg_on main fine'
+sed -i.bak 's/^\(moved [0-9]*\) next$/\1 main/' "$TG/prs"
+touch "$TG/down"; out=$($LOCAL_MERGE_QUEUE land tg --dry-run 2>&1); rc=$?
+check "with GitHub unreachable the base recorded at enqueue answers"              '[[ $rc == 0 && "$out" == *"would land"* ]]'
+node -e 'const fs=require("fs"),f=process.env.LOCAL_MERGE_QUEUE_STATE+"/queue.json",q=JSON.parse(fs.readFileSync(f));delete q.entries[0].base;fs.writeFileSync(f,JSON.stringify(q))'
+out=$($LOCAL_MERGE_QUEUE land tg 2>&1); rc=$?
+check "…and an entry with no recorded base is not landed on a guess"              '[[ $rc == 1 && "$out" == *"could not be read"* ]] && ! tg_on main moved'
+rm "$TG/down"; $LOCAL_MERGE_QUEUE land tg >/dev/null 2>&1
+check "…and lands once the base can be read"                                      'tg_on main moved'
+
+# holdBack reads the commits, so a pull request opened against the wrong base is caught too.
+tg_branch mislabelled next main
+tg_config '"holdBack": ["next"]'
+out=$(cd "$TG/repo-mislabelled" && $LOCAL_MERGE_QUEUE enqueue 2>&1)
+check "holdBack refuses a branch cut from the held branch, whatever its pull request says" '[[ "$out" == *"carries commits of \"next\""* && "$(tg_entries)" == "" ]]'
+tg_config; (cd "$TG/repo-mislabelled" && $LOCAL_MERGE_QUEUE enqueue) >/dev/null 2>&1; $LOCAL_MERGE_QUEUE approve mislabelled --repo tg >/dev/null 2>&1
+tg_config '"holdBack": ["next", "not-made-yet"]'
+out=$($LOCAL_MERGE_QUEUE land tg 2>&1); rc=$?
+check "…and refuses at landing one that was enqueued before the key was set"      '[[ $rc == 1 && "$out" == *"NOT LANDED — mislabelled"* ]] && ! tg_on main mislabelled'
+$LOCAL_MERGE_QUEUE dequeue mislabelled --repo tg >/dev/null 2>&1
+
+# The held branch takes in the first one by a merge, which keeps the first one's commits as they are.
+echo more > "$TG/repo/more.txt"; git -C "$TG/repo" add -A; git -C "$TG/repo" commit -qm "main moves"; git -C "$TG/repo" push -q origin main
+git -C "$TG/repo" worktree add -q -b catch-up "$TG/repo-catch-up" origin/next 2>/dev/null
+git -C "$TG/repo-catch-up" merge -q --no-edit origin/main; git -C "$TG/repo-catch-up" push -qu origin catch-up 2>/dev/null; echo "catch-up 90 next" >> "$TG/prs"
+(cd "$TG/repo-catch-up" && $LOCAL_MERGE_QUEUE enqueue --repo tg-next --no-rebase) >/dev/null 2>&1
+$LOCAL_MERGE_QUEUE approve catch-up --repo tg-next >/dev/null 2>&1; out=$($LOCAL_MERGE_QUEUE land tg-next 2>&1)
+check "the held branch takes in the first by a merge, commit for commit"          '[[ "$(git -C "$TG/origin.git" rev-list --count next..main)" == 0 ]]'
+tg_branch after-catch-up main main
+(cd "$TG/repo-after-catch-up" && $LOCAL_MERGE_QUEUE enqueue) >/dev/null 2>&1; $LOCAL_MERGE_QUEUE approve after-catch-up --repo tg >/dev/null 2>&1; out=$($LOCAL_MERGE_QUEUE land tg 2>&1)
+check "…and the first branch's own work still lands on it"                        'tg_on main after-catch-up'
+
+# The release of the held line: the key goes, and a branch at its tip lands like any other.
+git -C "$TG/repo" fetch -q origin; git -C "$TG/repo" worktree add -q -b release-next "$TG/repo-release-next" origin/next 2>/dev/null
+git -C "$TG/repo-release-next" merge -q --no-edit origin/main; git -C "$TG/repo-release-next" push -qu origin release-next 2>/dev/null; echo "release-next 91 main" >> "$TG/prs"
+out=$(cd "$TG/repo-release-next" && $LOCAL_MERGE_QUEUE enqueue --no-rebase 2>&1)
+check "the held line itself is refused while the key names it"                    '[[ "$out" == *"carries commits of \"next\""* ]]'
+tg_config
+(cd "$TG/repo-release-next" && $LOCAL_MERGE_QUEUE enqueue --no-rebase) >/dev/null 2>&1; $LOCAL_MERGE_QUEUE approve release-next --repo tg >/dev/null 2>&1; out=$($LOCAL_MERGE_QUEUE land tg 2>&1); rc=$?
+check "…and lands whole once the key is gone, leaving the second branch in place" '[[ $rc == 0 && "$(git -C "$TG/origin.git" rev-list --count main..next)" == 0 && -d "$TG/repo-next" ]]'
+tg_config '"holdBack": ["main"]'; out=$($LOCAL_MERGE_QUEUE status 2>&1)
+check "a holdBack that names the entry's own branch is a config error"            '[[ "$out" == *"the branch this entry lands on"* ]]'
+export PATH="$TG_SAVED_PATH"
+# TARGET-END
+
 
 echo
 echo "════════════════════════════════════════════════════════════════"
