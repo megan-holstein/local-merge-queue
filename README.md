@@ -143,6 +143,8 @@ The body carries scope, what is built, what is left, how to verify, and every de
 that belongs to the owner rather than to whoever wrote the branch. Keep it current with
 `gh pr edit <n> --body-file`.
 
+**The pull request's base must be the branch the entry lands on.** `enqueue` refuses a pull request that targets anything else, unless its base is the branch of another entry in the queue that leads there (a stack: enqueue the lower branch first). See [Two long-lived branches of one repository](#two-long-lived-branches-of-one-repository).
+
 If the branch must land after another one, in the same repo or a different one, declare
 that and the merge queue holds it back until the dependency is contained in its own `main`.
 
@@ -570,6 +572,25 @@ requirement and the post-landing verification, skip silently, which is what lets
 suite run against a bare local repo and what lets you use the merge queue on a repo that has
 no forge behind it at all.
 
+## Two long-lived branches of one repository
+
+A repository can have a second line of work, a `next` beside `main`, that takes landings of its own and must stay out of the first until its owner says so. Give it an entry of its own:
+
+```json
+"app":      { "checkout": "app",      "mainBranch": "main", "githubRepo": "your-org/app", "holdBack": ["next"], "gate": ["npm test"] },
+"app-next": { "checkout": "app-next", "mainBranch": "next", "githubRepo": "your-org/app", "gate": ["npm test"] }
+```
+
+The second entry's `checkout` is a worktree that stays on `next` (`git worktree add ../app-next next`). It has its own lock, batch worktree and reports, so runs of the two entries can overlap; if their gates compete for the machine, take turns.
+
+**Name the entry in every command: `local-merge-queue enqueue --repo app-next`.** The queue finds an entry by the repository's primary checkout, and from any worktree that is `app`. Three things keep a branch of one line off the other:
+
+- **The base of the pull request**, wherever `githubRepo` is set. `enqueue` refuses an entry whose pull request targets another branch and names the entry that lands there. `land` and `resume` read the base again before they build anything. An entry that fails is reported as `NOT LANDED`, keeps its place and its approval, and the entries behind it go on; the run exits 1. When no open pull request can be read, the base recorded at `enqueue` answers, and an entry with no recorded base is not landed.
+- **`holdBack`**, a repo-level array of branch names. The entry refuses a branch that carries a commit of a named branch which its own `mainBranch` does not have, whatever the pull request says. It reads commits, so it does not see one that was rebased or cherry-picked. Start the second line with a commit of its own (`git commit --allow-empty`), or a branch cut from it before its first landing carries nothing to recognize. A name origin does not have holds nothing back.
+- **`--no-rebase`** on the branch that brings `main` into `next`. Cut it from `next`, merge `origin/main` into it, and enqueue it with `--repo app-next --no-rebase`. Without the flag, a `next` that moved in the meantime makes the queue rebase it, which copies `main`'s commits under new ids and leaves the originals missing from `next`.
+
+To release the second line, take its name out of `holdBack`, cut a branch at its tip, merge `origin/main` into it, and enqueue it on the first entry with `--no-rebase`. Enqueue a branch, not `next` itself: cleanup removes the worktree and the branch of whatever landed, which would be the second entry's checkout, and moves the open pull requests based on it onto `main`.
+
 ## Lanes
 
 Lanes let one repository hold two deployables, a site and an app say, under one merge queue. A lane is a named set of paths with its own setup, gate and final check. The queue works out which lanes each entry touches and records them on the entry.
@@ -592,7 +613,7 @@ A repo declares lanes in its config entry. `repos.example.json` has a worked mon
 - A lane may also claim or refuse files by glob, with `patterns` and `exclude`; see [Patterns: claiming files by name, and keeping them out of a lane](#patterns-claiming-files-by-name-and-keeping-them-out-of-a-lane).
 - A lane may carry `setupWhen`, `setup`, `gate`, `gateEnv`, `gateModifies`, `finalCheck`, `protectedPaths` and `deploy`, with the meanings those keys have at repo level. The deploy marker is per lane; see [Lanes and the deploy marker](#lanes-and-the-deploy-marker).
 - `shared` is a repo-level array of path prefixes that count as belonging to every lane.
-- `checkout`, `mainBranch` and `githubRepo` stay at repo level.
+- `checkout`, `mainBranch`, `githubRepo` and `holdBack` stay at repo level.
 - When a repo declares `lanes`, a repo-level `setupWhen`, `setup`, `gate`, `gateEnv`, `finalCheck`, `protectedPaths` or `deploy` is a config error. `loadConfig` names the key and exits, so there is one answer to which gate ran.
 
 `enqueue` and `land` compute an entry's lanes from `git diff --name-only` between the merge base of the main branch and the branch, and from nothing else. A path under a lane's prefix (or matching its `patterns`, and not its `exclude`) belongs to that lane, a path under `shared` belongs to every lane, and any other path belongs to the `"*"` lane. An entry whose diff is empty, such as a cleanup-only entry, has no lanes. The lanes come back in config order, once each. `enqueue` stores them on the entry, and `land` computes them again after the rebase and stores that answer, since resolving a conflict can touch a file the first diff never saw.
@@ -689,6 +710,7 @@ A repo with no `lanes` key behaves exactly as before. `loadConfig` gives it one 
 - It refuses to land a repo whose primary checkout is dirty or off `main`, naming what is
   dirty, so that another session's in-flight edit is never swept into a landing.
 - **Local `main` equals `origin/main` before every entry starts.** The run fetches, fast-forwards a `main` that is behind, and stops, naming the commits, when `main` has commits `origin/main` does not (what a run killed between its merge and its push leaves behind). "Already in main" is asked of `origin/main`, so a merge that exists only in the primary checkout is never read as a landed branch and its entry is never cleaned up. Nothing is reset for you, since those commits may be somebody's own; the message prints the `reset --hard origin/main` that discards a killed run's leftovers. **The run records local `main` when that sync finishes and checks it again before the merge and before each redo** (see below): a pull, or a stray commit in the primary checkout, during the gate would otherwise move `main` under the rebase the gate ran on (and a stray commit would be pushed ungated), so the entry stalls with `local main moved during the gate`, and `resume` rebases and gates it again.
+- **A branch lands only where its pull request points.** An entry whose pull request targets another branch, or that carries commits of a branch the config holds back, is refused at `enqueue` and again at `land`. See [Two long-lived branches of one repository](#two-long-lived-branches-of-one-repository).
 - A push failure rolls the local merge back rather than leaving `main` ahead of `origin`.
 - `git branch -d` rather than `-D` does the deletion, so an unmerged branch survives.
 
