@@ -3757,6 +3757,44 @@ check "a holdBack that names the entry's own branch is a config error"          
 export PATH="$TG_SAVED_PATH"
 # TARGET-END
 
+# ONCE-BEGIN
+echo
+echo "── a landing never pays twice · a commit on untested paths during a batch's gate ──"
+r3_init n1
+n1_config () { r3_config n1 "\"batch\": {\"max\": 5}, $1 \"gate\": [\"$(r3_gate_step n1)\"], \"finalCheck\": \"true\""; }
+n1_batch () {  # tag, then the commits made on origin's main while the batch is gated (file=content ...)
+  local t="$1"; shift
+  r3_branch n1 $t-1 $t-1.txt=1; r3_branch n1 $t-2 $t-2.txt=2; r3_queue n1 $t-1 $t-2
+  : > "$ROOT/n1-gate.log"; r3_hold n1
+  $LOCAL_MERGE_QUEUE land n1 > "$ROOT/n1-land.out" 2>&1 &
+  BG=$!
+  r3_wait "$ROOT/n1-gate-started"
+  local c; for c in "$@"; do r3_outside n1 "$c" "bot: $c"; done
+  bot=$(git -C "$ROOT/n1-other" rev-parse HEAD)
+  touch "$ROOT/n1-release"; wait $BG; rc=$?; out=$(cat "$ROOT/n1-land.out"); r3_unhold n1
+}
+n1_config '"untestedPaths": ["data/daily.csv"],'
+n1_batch u data/daily.csv=1
+check "a commit on an untested path during the gate keeps the gate's result: one gate, both land"  '[[ $rc == 0 && "$(r3_gates n1)" == 1 && "$out" == *"landed 2 entries on main in one push"* && "$out" == *"on untested paths alone (data/daily.csv)"* ]] && r3_main_eq n1'
+check "…on top of that commit, whose file is there"                                        '[[ -f "$ROOT/n1/data/daily.csv" && -f "$ROOT/n1/u-1.txt" && -f "$ROOT/n1/u-2.txt" ]] && git -C "$ROOT/n1" merge-base --is-ancestor "$bot" main'
+check "…with one merge commit per entry, as ever, and everything cleaned up"               '[[ "$(git -C "$ROOT/n1" log --first-parent --format=%s "$bot"..main | tr "\n" ,)" == "Merge u-2,Merge u-1," && "$(r3_qinfo)" == "" && ! -d "$(r3_wt n1 u-1)" ]]'
+n1_batch v data/daily.csv=2 other/code.txt=1
+check "a second commit on any other path voids it: refused, and the gate is paid again"    '[[ "$out" == *"BATCH FAILED: main moved while the candidate was gated, so the gate result is stale (other/code.txt)"* && "$(r3_gates n1)" -gt 1 ]] && r3_main_eq n1'
+n1_batch w data/daily.csv.sh=1
+check "a file whose name only begins like a listed file is not listed"                     '[[ "$out" == *"the gate result is stale (data/daily.csv.sh)"* ]]'
+n1_config ''
+n1_batch x data/daily.csv=3
+check "with no list, any commit voids the gate, as before"                                 '[[ "$out" == *"BATCH FAILED: main moved while the candidate was gated, so the gate result is stale"* && "$(r3_gates n1)" -gt 1 ]]'
+n1_config '"untestedPaths": ["data/*"],'; out=$($LOCAL_MERGE_QUEUE status 2>&1); rc=$?
+check "a pattern in the list is a config error: the list is explicit"                      '[[ $rc != 0 && "$out" == *"untestedPaths"* ]]'
+# An entry landed alone, in a repository with one lane, whose every path is that lane's.
+n1_config '"untestedPaths": ["data/"],'
+r3_branch n1 y y.txt=1; r3_queue n1 y; : > "$ROOT/n1-gate.log"; r3_hold n1
+$LOCAL_MERGE_QUEUE land n1 > "$ROOT/n1-land.out" 2>&1 & BG=$!
+r3_wait "$ROOT/n1-gate-started"; r3_outside n1 data/daily.csv=4 "bot: data"; touch "$ROOT/n1-release"; wait $BG; rc=$?; r3_unhold n1
+check "an entry landed alone does not pay a second gate for an untested path either"       '[[ $rc == 0 && "$(r3_gates n1)" == 1 && -f "$ROOT/n1/y.txt" ]] && r3_main_eq n1'
+# ONCE-END
+
 
 echo
 echo "════════════════════════════════════════════════════════════════"
