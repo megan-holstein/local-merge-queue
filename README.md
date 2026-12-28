@@ -449,6 +449,18 @@ and minutes added to a gate are paid on every single landing.
 
 **A gate that modifies tracked files** (an install that rewrites a lockfile, a generator that rewrites a checked-in file) would stall every entry for ever, since its change looks like a change during the gate. A lane names the paths its gate may modify with `gateModifies`, an array of path prefixes relative to the repository root, empty by default: a tracked change under one of them, in a lane the entry gated, is the gate's own and is not counted. The `changed during the gate` stall lists the changed paths and names the key. The gate's rewrite is never part of what lands, since only the gated commit merges.
 
+<a id="rerun"></a>**A failed suite runs again alone, twice, where the lane's `rerun` says how.** A gate of many suites on a busy machine goes red on one that passes by itself, and a second gate would pay for all the others to ask the same question.
+
+```json
+"rerun": { "failed": "node tools/failed-suites.mjs", "alone": "bash -c \"$LOCAL_MERGE_QUEUE_RERUN\"", "max": 3 }
+```
+
+- **`failed`** runs after a red gate step, where the gate ran. It reads what the step left (`$LOCAL_MERGE_QUEUE_GATE_LOG`, a file with the step's output; `$LOCAL_MERGE_QUEUE_GATE_STEP`; `$LOCAL_MERGE_QUEUE_GATE_STARTED`, in milliseconds) and prints one JSON object a line for each failed suite: `{"suite": "test/x.test.mjs", "command": "node test/x.test.mjs", "output": "…"}`. It exits 0 only when those suites are the whole reason the step is red. For a typecheck, an architecture check, a build or a run it cannot account for it exits with another status and one line on stderr, and the red stands.
+- **`alone`** runs one command, `$LOCAL_MERGE_QUEUE_RERUN`, under the step's timeout.
+- **Two greens clear a suite; a red one makes the step red.** More than `max` failed suites (3 when absent) are breakage, and none runs again. A step that timed out is never cleared.
+- **A cleared failure is kept.** The queue writes it to `<state>/flakes.json`, with the output in `<state>/flakes/`, and with a `githubRepo` it comments the output on the open issue whose title begins with the suite's name, or files one. It names each as the run ends. A GitHub that does not answer costs the comment, not the landing.
+- **A suite on the `knownRedRefuse` list is cleared once in seven days.** Its second flake in that time stops the landing: a batch ends the run with `LANDING STOPPED` and exit 2, its entries still approved, and an entry landed alone stalls. The list is read from the primary checkout and from the gated tree together, and one that cannot be read clears nothing.
+
 The **final check** runs once, in the primary checkout, after the whole batch has landed, and under the landing lock, so a second `land` cannot fast-forward that checkout beneath it.
 It reports rather than gates, because each entry already passed the gate on its own
 content.

@@ -3793,6 +3793,87 @@ r3_branch n1 y y.txt=1; r3_queue n1 y; : > "$ROOT/n1-gate.log"; r3_hold n1
 $LOCAL_MERGE_QUEUE land n1 > "$ROOT/n1-land.out" 2>&1 & BG=$!
 r3_wait "$ROOT/n1-gate-started"; r3_outside n1 data/daily.csv=4 "bot: data"; touch "$ROOT/n1-release"; wait $BG; rc=$?; r3_unhold n1
 check "an entry landed alone does not pay a second gate for an untested path either"       '[[ $rc == 0 && "$(r3_gates n1)" == 1 && -f "$ROOT/n1/y.txt" ]] && r3_main_eq n1'
+
+echo
+echo "── a landing never pays twice · a failed suite runs again alone, twice ──"
+r3_init n2
+mkdir -p "$ROOT/n2-bin"; : > "$ROOT/n2-gh.log"; echo '[]' > "$ROOT/n2-issues"
+cat > "$ROOT/n2-bin/gh" <<'STUB'
+#!/bin/bash
+echo "$1 $2 $3" >> "$ROOT/n2-gh.log"
+case "$1 $2" in
+  "issue list")    [ -e "$ROOT/n2-gh-down" ] && exit 1; cat "$ROOT/n2-issues" ;;
+  "issue comment") cat >> "$ROOT/n2-gh.log" ;;
+  "issue create")  while [ $# -gt 0 ]; do [ "$1" = --title ] && { echo "title: $2" >> "$ROOT/n2-gh.log"; printf '[{"number":77,"title":"%s"}]' "$2" > "$ROOT/n2-issues"; }; shift; done; cat >> "$ROOT/n2-gh.log"; echo "https://github.com/o/r/issues/77" ;;
+  "pr list")       # an open pull request for every branch, merged once origin's main holds it
+    while [ $# -gt 0 ]; do [ "$1" = --head ] && b="$2"; shift; done; [ -n "${b:-}" ] || { echo '[]'; exit 0; }
+    git -C "$ROOT/n2-origin.git" cat-file -e "main:$b.txt" 2>/dev/null && st=MERGED || st=OPEN
+    echo "[{\"number\":9,\"state\":\"$st\",\"isDraft\":false,\"baseRefName\":\"main\"}]" ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$ROOT/n2-bin/gh"; N2_SAVED_PATH="$PATH"; export PATH="$ROOT/n2-bin:$PATH"
+# A gate step with suites: each name in n2-red fails in the gate; a suite in n2-sick fails alone as
+# well, and one in n2-sick2 fails the second time it runs alone. `kind` "type" is a typecheck.
+cat > "$ROOT/n2-gate.sh" <<'SH'
+echo "gate-run $(basename "$PWD") $1" >> "$ROOT/n2-gate.log"
+[ "$1" = type ] && { [ ! -e "$ROOT/n2-type-red" ]; exit; }
+[ -e other/broken.txt ] && { echo "SUITE-RED test/broken"; exit 1; }
+rc=0; for s in $(cat "$ROOT/n2-red" 2>/dev/null); do echo "SUITE-RED $s"; rc=1; done; exit $rc
+SH
+cat > "$ROOT/n2-failed.sh" <<'SH'
+grep -q "type" <<<"$LOCAL_MERGE_QUEUE_GATE_STEP" && { echo "a typecheck has no suites" >&2; exit 3; }
+sed -n 's/^SUITE-RED \(.*\)$/{"suite":"\1","command":"run \1","output":"the output of \1"}/p' "$LOCAL_MERGE_QUEUE_GATE_LOG"
+SH
+cat > "$ROOT/n2-alone.sh" <<'SH'
+s="${LOCAL_MERGE_QUEUE_RERUN#run }"; echo "alone $s" >> "$ROOT/n2-gate.log"
+grep -qx "$s" "$ROOT/n2-sick" 2>/dev/null && exit 1
+grep -qx "$s" "$ROOT/n2-sick2" 2>/dev/null && [ "$(grep -cx "alone $s" "$ROOT/n2-gate.log")" -gt 1 ] && exit 1
+[ "$s" != test/broken ]
+SH
+n2_config () { r3_config n2 "\"batch\": {\"max\": 8}, \"githubRepo\": \"o/r\", \"knownRedRefuse\": \"safety.txt\", \"gate\": [\"bash $ROOT/n2-gate.sh type\", \"bash $ROOT/n2-gate.sh suites\"], \"rerun\": { \"failed\": \"bash $ROOT/n2-failed.sh\", \"alone\": \"bash $ROOT/n2-alone.sh\" }"; }
+n2_config
+( cd "$ROOT/n2" && printf '# guarded\ntest/words\n' > safety.txt && git add -A && git commit -qm safety && git push -q origin main )
+n2_land () { : > "$ROOT/n2-gate.log"; out=$($LOCAL_MERGE_QUEUE land n2 2>&1); rc=$?; rm -f "$ROOT/n2-red" "$ROOT/n2-sick" "$ROOT/n2-sick2" "$ROOT/n2-type-red"; }
+n2_two () { r3_branch n2 $1-1 $1-1.txt=1; r3_branch n2 $1-2 $1-2.txt=2; r3_queue n2 $1-1 $1-2; }
+n2_alone () { grep -c "^alone $1\$" "$ROOT/n2-gate.log"; }
+n2_suites () { grep -c "^gate-run .* suites" "$ROOT/n2-gate.log"; }
+n2_clear () { local b; for b in "$@"; do $LOCAL_MERGE_QUEUE dequeue $b --repo n2 >/dev/null 2>&1; done; }
+n2_two a; echo test/slow > "$ROOT/n2-red"; n2_land
+check "a suite that fails in the gate and passes alone twice: one gate, and the batch lands" '[[ $rc == 0 && "$(n2_suites)" == 1 && "$(n2_alone test/slow)" == 2 && "$out" == *"landed 2 entries on main in one push"* ]] && r3_main_eq n2'
+check "…the gate's own output is still in the run's output"                      '[[ "$out" == *"SUITE-RED test/slow"* ]]'
+check "…the failure is filed as an issue with its output"                        'grep -q "^title: test/slow: fails now and then" "$ROOT/n2-gh.log" && grep -q "the output of test/slow" "$ROOT/n2-gh.log"'
+check "…and kept in the queue's record, and said as the run ends"                '[[ "$(node -p "JSON.parse(require(\"fs\").readFileSync(process.env.LOCAL_MERGE_QUEUE_STATE+\"/flakes.json\")).map(f=>f.suite+\"#\"+f.issue).join()")" == "test/slow#77" && "$out" == *flaky*"test/slow at "*"o/r#77"* ]]'
+: > "$ROOT/n2-gh.log"; n2_two b; echo test/slow > "$ROOT/n2-red"; n2_land
+check "an ordinary suite may flake again: it lands, and the same issue gets a comment" '[[ $rc == 0 && "$(n2_suites)" == 1 ]] && grep -q "^issue comment 77" "$ROOT/n2-gh.log" && ! grep -q "^issue create" "$ROOT/n2-gh.log"'
+
+n2_two c; echo test/words > "$ROOT/n2-red"; n2_land
+check "a guarded suite's first flake runs alone twice and lands"                 '[[ $rc == 0 && "$(n2_alone test/words)" == 2 && "$out" == *"landed 2 entries"* ]]'
+n2_two d; tip=$(git -C "$ROOT/n2-origin.git" rev-parse main); echo test/words > "$ROOT/n2-red"; n2_land
+check "its second flake within seven days stops the landing: nothing landed, no second gate, exit 2" '[[ $rc == 2 && "$out" == *"LANDING STOPPED"*"second flake of a guarded suite in 7 days"* && "$(n2_suites)" == 1 && "$(git -C "$ROOT/n2-origin.git" rev-parse main)" == "$tip" ]]'
+check "…the entries stay approved"                                               '[[ "$(r3_qinfo)" == "d-1:approved,d-2:approved" ]]'
+node -e 'const f=process.env.LOCAL_MERGE_QUEUE_STATE+"/flakes.json",fs=require("fs"),a=JSON.parse(fs.readFileSync(f));for(const x of a)x.at=new Date(Date.now()-8*864e5).toISOString();fs.writeFileSync(f,JSON.stringify(a))'
+echo test/words > "$ROOT/n2-red"; n2_land
+check "eight days later it is a first flake again"                               '[[ $rc == 0 && "$out" == *"landed 2 entries"* ]]'
+
+# One entry alone, so a red stalls it: the reds no second run may clear.
+n2_one () { r3_branch n2 $1 $1.txt=1; r3_queue n2 $1; }
+n2_one e; echo test/slow > "$ROOT/n2-red"; echo test/slow > "$ROOT/n2-sick"; n2_land
+check "a suite that fails again alone is red after one more run, and the entry stalls" '[[ $rc == 2 && "$(n2_alone test/slow)" == 1 && "$out" == *"failed again alone: test/slow"* && "$(r3_qinfo)" == "e:stalled" ]]'
+n2_clear e; n2_one f; echo test/slow > "$ROOT/n2-red"; echo test/slow > "$ROOT/n2-sick2"; n2_land
+check "one green and one red alone is red"                                       '[[ $rc == 2 && "$(n2_alone test/slow)" == 2 && "$(r3_qinfo)" == "f:stalled" ]]'
+n2_clear f; n2_one g; touch "$ROOT/n2-type-red"; n2_land
+check "a red typecheck is never run again"                                       '[[ $rc == 2 && "$(grep -c "gate-run .* type" "$ROOT/n2-gate.log")" == 1 && "$(grep -c "^alone" "$ROOT/n2-gate.log")" == 0 && "$out" == *"no suite runs again alone: a typecheck has no suites"* ]]'
+n2_clear g; n2_one h; echo "test/a test/b test/c test/d" > "$ROOT/n2-red"; n2_land
+check "four failed suites are breakage: none runs again"                         '[[ $rc == 2 && "$(grep -c "^alone" "$ROOT/n2-gate.log")" == 0 && "$out" == *"4 suites failed, more than 3"* ]]'
+n2_clear h; n2_one i; echo test/slow > "$ROOT/n2-red"; git -C "$ROOT/n2" mv safety.txt safe.txt; git -C "$ROOT/n2" commit -qm "no list"; git -C "$ROOT/n2" push -q origin main; n2_land
+check "without the guarded list nothing can be cleared"                          '[[ $rc == 2 && "$out" == *"safety.txt cannot be read"* ]]'
+n2_clear i; git -C "$ROOT/n2" mv safe.txt safety.txt; git -C "$ROOT/n2" commit -qm "the list again"; git -C "$ROOT/n2" push -q origin main
+n2_one j; echo test/other > "$ROOT/n2-red"; touch "$ROOT/n2-gh-down"; n2_land; rm "$ROOT/n2-gh-down"
+check "a GitHub that does not answer costs the issue and not the landing, and the run says so" '[[ $rc == 0 && "$out" == *"test/other at "*"NO ISSUE COULD BE WRITTEN"* && -n "$(ls "$LOCAL_MERGE_QUEUE_STATE/flakes" | grep test_other)" ]]'
+r3_config n2 '"gate": ["true"], "rerun": { "failed": "true" }'; out=$($LOCAL_MERGE_QUEUE status 2>&1); rc=$?
+check "a rerun with one command is a config error"                               '[[ $rc != 0 && "$out" == *"\"rerun\" needs two commands"* ]]'
+export PATH="$N2_SAVED_PATH"
 # ONCE-END
 
 
