@@ -1613,7 +1613,7 @@ check "…and the queue is empty"                                  '[[ "$(qinfo)
 check "the batch changed exactly the three files, and nothing else" '[[ "$(git -C "$ROOT/brepo" diff --name-only "$o_before" main | tr "\n" " ")" == "g-1.txt g-2.txt g-3.txt " ]]'
 check "the batch left no mark behind on the queue"               '! grep -q "\"batch\"" "$LOCAL_MERGE_QUEUE_STATE/queue.json"'
 
-# A batch whose second entry fails the gate: falls back, lands the first, stalls the second, leaves the third approved.
+# A batch whose second entry fails the gate: splits in half, lands the first, stalls the second, leaves the third approved.
 write_b_config '"batch": {"max": 5},'
 bb f-1 f-1.txt=1; bb f-2 f-2.txt=2 bad.txt=x; bb f-3 f-3.txt=3
 for b in f-1 f-2 f-3; do bq $b; done; bapprove f-1 f-2 f-3
@@ -1621,19 +1621,19 @@ f2o=$(git -C "$ROOT/borigin.git" rev-parse refs/heads/f-2); f3o=$(git -C "$ROOT/
 : > "$BLOG"
 out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
 cd "$ROOT/brepo"
-check "a red candidate says the batch failed and the run fell back" '[[ "$out" == *"BATCH FAILED: the gate failed on the candidate"* && "$out" == *"Falling back to landing f-1, f-2, f-3 one at a time"* ]]'
+check "a red candidate says the batch failed and is split in half" '[[ "$out" == *"BATCH FAILED: the gate failed on the candidate"* && "$out" == *"Splitting it in half: f-1, f-2; then f-3."* ]]'
 check "…the entry before the failure landed"                     '[[ -f f-1.txt ]]'
 check "…the failing entry is the one that stalled, and exit is 2" '[[ $rc == 2 && "$(qinfo)" == "f-2:stalled,f-3:approved" ]]'
 check "…the entry after it was left approved and unlanded"       '[[ ! -f f-3.txt && ! -f f-2.txt ]]'
 check "…nothing of the failed batch was pushed first"            '[[ "$(git -C "$ROOT/borigin.git" rev-parse refs/heads/f-2)" == "$f2o" && "$(git -C "$ROOT/borigin.git" rev-parse refs/heads/f-3)" == "$f3o" ]]'
-check "…the gate ran on the candidate, then on each entry alone" '[[ "$(gates)" == 3 ]]'
+check "…the gate ran on the candidate, on its red half, then on that half's two entries" '[[ "$(gates)" == 4 ]]'
 check "…and the stall report names the gate"                     'grep -q "gate failed after rebase" "$LOCAL_MERGE_QUEUE_STATE/reports/b-f-2.md"'
 $LOCAL_MERGE_QUEUE dequeue f-2 --repo b >/dev/null 2>&1
 : > "$BLOG"
 $LOCAL_MERGE_QUEUE land b >/dev/null 2>&1
 check "the third lands alone once the stall is cleared"          '[[ -f "$ROOT/brepo/f-3.txt" && "$(gates)" == 1 ]]'
 
-# A conflict between two entries of a batch: nothing gated, nothing pushed, fallback, the second stalls.
+# A conflict between two entries of a batch: nothing gated, nothing pushed, split, the second stalls.
 bb k-1 shared.txt=$'one\nFIRST\nthree\n'; bb k-2 shared.txt=$'one\nSECOND\nthree\n'; bb k-3 k-3.txt=3
 for b in k-1 k-2 k-3; do bq $b; done; bapprove k-1 k-2 k-3
 : > "$BLOG"
@@ -1649,7 +1649,7 @@ bb p-1 harness/voice.md=$'first prose\n'; bb p-2 harness/voice.md=$'second prose
 bq p-1; bq p-2; bapprove p-1 p-2
 out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
 check "a protected-path conflict in a batch names the owner's call" '[[ "$out" == *"a protected path: the owner"* ]]'
-check "…and the fallback stall still says OWNER DECISION REQUIRED" '[[ $rc == 2 ]] && grep -q "OWNER DECISION REQUIRED" "$LOCAL_MERGE_QUEUE_STATE/reports/b-p-2.md"'
+check "…and the stall still says OWNER DECISION REQUIRED" '[[ $rc == 2 ]] && grep -q "OWNER DECISION REQUIRED" "$LOCAL_MERGE_QUEUE_STATE/reports/b-p-2.md"'
 $LOCAL_MERGE_QUEUE dequeue p-2 --repo b >/dev/null 2>&1
 
 # A batch stops at an entry that is not approved, is --no-rebase, or is capped by max.
@@ -1798,7 +1798,7 @@ bq uc-1; bq uc-2; bapprove uc-1 uc-2
 : > "$BLOG"
 out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
 cd "$ROOT/brepo"
-check "a red union gate says which lane failed and falls back"    '[[ "$out" == *"BATCH FAILED: the gate of lane b failed on the candidate"* && "$out" == *"Falling back to landing uc-1, uc-2 one at a time"* ]]'
+check "a red union gate says which lane failed and is split"    '[[ "$out" == *"BATCH FAILED: the gate of lane b failed on the candidate"* && "$out" == *"Splitting it in half: uc-1; then uc-2."* ]]'
 check "…the [a] entry landed alone, the [a, b] entry stalled, exit 2" '[[ $rc == 2 && -f a/uc-1.txt && ! -f a/uc-2.txt && "$(qinfo)" == "uc-2:stalled" ]]'
 check "…the candidate ran a then b, the [a] entry then ran only a, the stalled one a then b" '[[ "$(cat "$BLOG" | tr "\n" " ")" == "gate-a gate-b gate-a gate-a gate-b " ]]'
 check "…and the stall report names the lane"                      'grep -q "lane b" "$LOCAL_MERGE_QUEUE_STATE/reports/b-uc-2.md"'
@@ -1882,7 +1882,7 @@ check "the pair forms a batch before the rebase (they share lane b)" '[[ "$dry" 
 mbefore=$(git -C "$ROOT/brepo" rev-parse main); pbefore=$(main_pushes)
 out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
 cd "$ROOT/brepo"
-check "an entry whose lanes share nothing once rebased fails the batch, naming it" '[[ "$out" == *"BATCH FAILED: gj-2 shares no lane with the entries before it once rebased"* && "$out" == *"Falling back to landing gj-1, gj-2 one at a time"* ]]'
+check "an entry whose lanes share nothing once rebased fails the batch, naming it" '[[ "$out" == *"BATCH FAILED: gj-2 shares no lane with the entries before it once rebased"* && "$out" == *"Splitting it in half: gj-1; then gj-2."* ]]'
 check "…nothing was gated or pushed for the batch: its remote branches were not rewritten and main was first pushed by gj-1 alone" '[[ "$out" != *"already carry"*"rebased tip"* && "$out" != *"landed 2 entries on main in one push"* && "$(main_pushes)" == $((pbefore + 2)) ]] && first_push_is_single "$mbefore" "$pbefore"'
 check "…then both land one at a time, each gated on its own lanes (b, then a)" '[[ $rc == 0 && "$(qinfo)" == "" && -f b/same.txt && -f a/gj-2.txt && "$(cat "$BLOG" | tr "\n" " ")" == "gate-b gate-a " ]]'
 
@@ -1908,7 +1908,7 @@ check "the pair forms a batch before the rebase (they share lanes a and b)" '[[ 
 mbefore=$(git -C "$ROOT/brepo" rev-parse main); pbefore=$(main_pushes)
 out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
 cd "$ROOT/brepo"
-check "lanes that would change a deploy marker once rebased fail the batch, naming the lane and the merge" '[[ "$out" == *"BATCH FAILED: the lanes of an entry changed when it was rebased, so the deploy marker of lane a on gm-1"*"would be wrong"* && "$out" == *"Falling back to landing gm-1, gm-2 one at a time"* ]]'
+check "lanes that would change a deploy marker once rebased fail the batch, naming the lane and the merge" '[[ "$out" == *"BATCH FAILED: the lanes of an entry changed when it was rebased, so the deploy marker of lane a on gm-1"*"would be wrong"* && "$out" == *"Splitting it in half: gm-1; then gm-2."* ]]'
 check "…nothing was gated or pushed for the batch: main was first pushed by gm-1 alone" '[[ "$out" != *"already carry"*"rebased tip"* && "$out" != *"landed 2 entries on main in one push"* ]] && first_push_is_single "$mbefore" "$pbefore"'
 check "…then both land one at a time (the candidate's gate never ran)" '[[ "$(qinfo)" == "" && -f a/same.txt && -f b/gm-1.txt && -f b/gm-2.txt && "$(cat "$BLOG" | tr "\n" " ")" == "gate-a gate-b gate-b " ]]'
 
@@ -2033,7 +2033,7 @@ check "…and main was pushed to origin exactly once"              '[[ "$(main_p
 check "…so every state origin ever held as main has both a and b"  'while read c; do git -C "$ROOT/borigin.git" ls-tree -r --name-only $c | grep -q pair-a && git -C "$ROOT/borigin.git" ls-tree -r --name-only $c | grep -q pair-b || exit 1; done < "$ROOT/main-pushes.log"'
 check "…the pushed commit is the one the gate ran on"            '[[ "$(git -C "$ROOT/borigin.git" rev-parse main)" == "$(git -C "$ROOT/brepo" rev-parse main)" && "$(tail -1 "$ROOT/main-pushes.log")" == "$(git -C "$ROOT/borigin.git" rev-parse main)" ]]'
 
-# The origin rejects the batch's push: nothing has landed, and the run falls back.
+# The origin rejects the batch's push: nothing has landed, and the batch is built again.
 cat > "$ROOT/b-repos.json" <<JSON
 { "repos": { "b": { "checkout": "$ROOT/brepo", "batch": {"max": 5}, "gate": ["bash $ROOT/hold-gate.sh"], "finalCheck": "true" } } }
 JSON
@@ -2041,12 +2041,12 @@ bb rj-1 rj-1.txt=1; bb rj-2 rj-2.txt=2; bb rj-3 rj-3.txt=3
 for b in rj-1 rj-2 rj-3; do bq $b; done; bapprove rj-1 rj-2 rj-3
 : > "$BLOG"; : > "$ROOT/main-pushes.log"; touch "$ROOT/reject-next"
 out=$($LOCAL_MERGE_QUEUE land b 2>&1); rc=$?
-check "a rejected push of main fails the batch with nothing landed, and says so" '[[ "$out" == *"BATCH FAILED: origin rejected the push of main, so nothing has landed"* && "$out" == *"Falling back to landing rj-1, rj-2, rj-3 one at a time"* ]]'
-check "…the entries then land one at a time (the rejected push, then one push each)" '[[ $rc == 0 && -f "$ROOT/brepo/rj-1.txt" && -f "$ROOT/brepo/rj-3.txt" && "$(main_pushes)" == 4 && "$(gates)" == 4 ]]'
+check "a rejected push of main fails the batch with nothing landed, and says so" '[[ "$out" == *"BATCH FAILED: origin rejected the push of main, so nothing has landed"* && "$out" == *"The batch is built and gated again"* ]]'
+check "…and lands whole on its second gate (the rejected push, then one)" '[[ $rc == 0 && -f "$ROOT/brepo/rj-1.txt" && -f "$ROOT/brepo/rj-3.txt" && "$(main_pushes)" == 2 && "$(gates)" == 2 ]]'
 check "…leaving no batch mark and no lock"                       '! grep -q "\"batch\"" "$LOCAL_MERGE_QUEUE_STATE/queue.json" && [[ ! -e "$LOCAL_MERGE_QUEUE_STATE/locks/b" && ! -e "$LOCAL_MERGE_QUEUE_STATE/queue.lock" ]]'
 
 # THE EXIT PATH (reviewer, ruling 3): the origin rejects EVERY push, so the
-# fallback's own push fails and the run dies. Marks and the landing lock must not survive it.
+# last push fails and the run dies. Marks and the landing lock must not survive it.
 bb px-1 px-1.txt=1; bb px-2 px-2.txt=2; bb px-3 px-3.txt=3
 for b in px-1 px-2 px-3; do bq $b; done; bapprove px-1 px-2 px-3
 touch "$ROOT/reject-all"
@@ -2071,7 +2071,7 @@ wait_for "$ROOT/gate-started"
 touch "$ROOT/gate-release"; wait $BG
 out=$(cat "$ROOT/b-land.out"); unset HOLD_MATCH; clear_hold
 check "a branch pushed to during the gate fails the batch: the gate did not see what would land" '[[ "$out" == *"BATCH FAILED: mv-2 changed while the batch was gated"* ]]'
-check "…every entry is then gated on its own (one batch gate, three single gates)" '[[ "$(gates)" == 4 && -f "$ROOT/brepo/mv-1.txt" && -f "$ROOT/brepo/mv-2.txt" && -f "$ROOT/brepo/mv-late.txt" && -f "$ROOT/brepo/mv-3.txt" ]]'
+check "…the batch is then built again with that commit and gated whole (two gates)" '[[ "$(gates)" == 2 && -f "$ROOT/brepo/mv-1.txt" && -f "$ROOT/brepo/mv-2.txt" && -f "$ROOT/brepo/mv-late.txt" && -f "$ROOT/brepo/mv-3.txt" ]]'
 
 # A gate that moves the batch worktree off the candidate (it commits) has not vouched for the candidate.
 cat > "$ROOT/commit-gate.sh" <<SH
@@ -2624,7 +2624,7 @@ c8_gated
 echo "left by somebody" > "$(r3_wt c8 wc-2)/scratch.txt"
 c8_release
 check "an untracked file made in an entry's worktree during the batch gate fails the batch" '[[ "$out" == *"BATCH FAILED: wc-2 changed while the batch was gated"* ]]'
-check "…and the entries still land, one at a time"                                         '[[ -f "$ROOT/c8/wc-1.txt" && -f "$ROOT/c8/wc-2.txt" ]]'
+check "…and the entries still land"                                         '[[ -f "$ROOT/c8/wc-1.txt" && -f "$ROOT/c8/wc-2.txt" ]]'
 
 # 2. Guard: the entry's remote branch is compared with what it was. Nothing is published before it fails.
 c8_pair rb
@@ -2681,7 +2681,7 @@ c8_pair fm
 touch "$ROOT/c8-reject-main"
 out=$($LOCAL_MERGE_QUEUE land c8 2>&1)
 rm -f "$ROOT/c8-reject-main"
-check "the failed-batch message says the entries' remote tips were already rewritten"          '[[ "$out" == *"BATCH FAILED: origin rejected the push of main, so nothing has landed"* && "$out" == *"remote branch"*"fm-1, fm-2"*"already"*"rebased tips"* && "$out" == *"Falling back to landing fm-1, fm-2 one at a time"* ]]'
+check "the failed-batch message says the entries' remote tips were already rewritten"          '[[ "$out" == *"BATCH FAILED: origin rejected the push of main, so nothing has landed"* && "$out" == *"remote branch"*"fm-1, fm-2"*"already"*"rebased tips"* && "$out" == *"The batch is built and gated again"* ]]'
 
 echo
 echo "── round 3 · both guards of a lock's release are kept, and each is pinned ───"
@@ -3756,6 +3756,164 @@ tg_config '"holdBack": ["main"]'; out=$($LOCAL_MERGE_QUEUE status 2>&1)
 check "a holdBack that names the entry's own branch is a config error"            '[[ "$out" == *"the branch this entry lands on"* ]]'
 export PATH="$TG_SAVED_PATH"
 # TARGET-END
+
+# ONCE-BEGIN
+echo
+echo "── a landing never pays twice · a commit on untested paths during a batch's gate ──"
+r3_init n1
+n1_config () { r3_config n1 "\"batch\": {\"max\": 5}, $1 \"gate\": [\"$(r3_gate_step n1)\"], \"finalCheck\": \"true\""; }
+n1_batch () {  # tag, then the commits made on origin's main while the batch is gated (file=content ...)
+  local t="$1"; shift
+  r3_branch n1 $t-1 $t-1.txt=1; r3_branch n1 $t-2 $t-2.txt=2; r3_queue n1 $t-1 $t-2
+  : > "$ROOT/n1-gate.log"; r3_hold n1
+  $LOCAL_MERGE_QUEUE land n1 > "$ROOT/n1-land.out" 2>&1 &
+  BG=$!
+  r3_wait "$ROOT/n1-gate-started"
+  local c; for c in "$@"; do r3_outside n1 "$c" "bot: $c"; done
+  bot=$(git -C "$ROOT/n1-other" rev-parse HEAD)
+  touch "$ROOT/n1-release"; wait $BG; rc=$?; out=$(cat "$ROOT/n1-land.out"); r3_unhold n1
+}
+n1_config '"untestedPaths": ["data/daily.csv"],'
+n1_batch u data/daily.csv=1
+check "a commit on an untested path during the gate keeps the gate's result: one gate, both land"  '[[ $rc == 0 && "$(r3_gates n1)" == 1 && "$out" == *"landed 2 entries on main in one push"* && "$out" == *"on untested paths alone (data/daily.csv)"* ]] && r3_main_eq n1'
+check "…on top of that commit, whose file is there"                                        '[[ -f "$ROOT/n1/data/daily.csv" && -f "$ROOT/n1/u-1.txt" && -f "$ROOT/n1/u-2.txt" ]] && git -C "$ROOT/n1" merge-base --is-ancestor "$bot" main'
+check "…with one merge commit per entry, as ever, and everything cleaned up"               '[[ "$(git -C "$ROOT/n1" log --first-parent --format=%s "$bot"..main | tr "\n" ,)" == "Merge u-2,Merge u-1," && "$(r3_qinfo)" == "" && ! -d "$(r3_wt n1 u-1)" ]]'
+n1_batch v data/daily.csv=2 other/code.txt=1
+check "a second commit on any other path voids it: refused, and the gate is paid again"    '[[ "$out" == *"BATCH FAILED: main moved while the candidate was gated, so the gate result is stale (other/code.txt)"* && "$(r3_gates n1)" == 2 && "$out" == *"landed 2 entries on main in one push"* ]] && r3_main_eq n1'
+n1_batch w data/daily.csv.sh=1
+check "a file whose name only begins like a listed file is not listed"                     '[[ "$out" == *"the gate result is stale (data/daily.csv.sh)"* ]]'
+n1_config ''
+n1_batch x data/daily.csv=3
+check "with no list, any commit voids the gate, as before"                                 '[[ "$out" == *"BATCH FAILED: main moved while the candidate was gated, so the gate result is stale"* && "$(r3_gates n1)" -gt 1 ]]'
+n1_config '"untestedPaths": ["data/*"],'; out=$($LOCAL_MERGE_QUEUE status 2>&1); rc=$?
+check "a pattern in the list is a config error: the list is explicit"                      '[[ $rc != 0 && "$out" == *"untestedPaths"* ]]'
+# An entry landed alone, in a repository with one lane, whose every path is that lane's.
+n1_config '"untestedPaths": ["data/"],'
+r3_branch n1 y y.txt=1; r3_queue n1 y; : > "$ROOT/n1-gate.log"; r3_hold n1
+$LOCAL_MERGE_QUEUE land n1 > "$ROOT/n1-land.out" 2>&1 & BG=$!
+r3_wait "$ROOT/n1-gate-started"; r3_outside n1 data/daily.csv=4 "bot: data"; touch "$ROOT/n1-release"; wait $BG; rc=$?; r3_unhold n1
+check "an entry landed alone does not pay a second gate for an untested path either"       '[[ $rc == 0 && "$(r3_gates n1)" == 1 && -f "$ROOT/n1/y.txt" ]] && r3_main_eq n1'
+
+echo
+echo "── a landing never pays twice · a failed suite runs again alone, twice ──"
+r3_init n2
+mkdir -p "$ROOT/n2-bin"; : > "$ROOT/n2-gh.log"; echo '[]' > "$ROOT/n2-issues"
+cat > "$ROOT/n2-bin/gh" <<'STUB'
+#!/bin/bash
+echo "$1 $2 $3" >> "$ROOT/n2-gh.log"
+case "$1 $2" in
+  "issue list")    [ -e "$ROOT/n2-gh-down" ] && exit 1; cat "$ROOT/n2-issues" ;;
+  "issue comment") cat >> "$ROOT/n2-gh.log" ;;
+  "issue create")  while [ $# -gt 0 ]; do [ "$1" = --title ] && { echo "title: $2" >> "$ROOT/n2-gh.log"; printf '[{"number":77,"title":"%s"}]' "$2" > "$ROOT/n2-issues"; }; shift; done; cat >> "$ROOT/n2-gh.log"; echo "https://github.com/o/r/issues/77" ;;
+  "pr list")       # an open pull request for every branch, merged once origin's main holds it
+    while [ $# -gt 0 ]; do [ "$1" = --head ] && b="$2"; shift; done; [ -n "${b:-}" ] || { echo '[]'; exit 0; }
+    git -C "$ROOT/n2-origin.git" cat-file -e "main:$b.txt" 2>/dev/null && st=MERGED || st=OPEN
+    echo "[{\"number\":9,\"state\":\"$st\",\"isDraft\":false,\"baseRefName\":\"main\"}]" ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$ROOT/n2-bin/gh"; N2_SAVED_PATH="$PATH"; export PATH="$ROOT/n2-bin:$PATH"
+# A gate step with suites: each name in n2-red fails in the gate; a suite in n2-sick fails alone as
+# well, and one in n2-sick2 fails the second time it runs alone. `kind` "type" is a typecheck.
+cat > "$ROOT/n2-gate.sh" <<'SH'
+echo "gate-run $(basename "$PWD") $1" >> "$ROOT/n2-gate.log"
+[ "$1" = type ] && { [ ! -e "$ROOT/n2-type-red" ]; exit; }
+[ -e other/broken.txt ] && { echo "SUITE-RED test/broken"; exit 1; }
+rc=0; for s in $(cat "$ROOT/n2-red" 2>/dev/null); do echo "SUITE-RED $s"; rc=1; done; exit $rc
+SH
+cat > "$ROOT/n2-failed.sh" <<'SH'
+grep -q "type" <<<"$LOCAL_MERGE_QUEUE_GATE_STEP" && { echo "a typecheck has no suites" >&2; exit 3; }
+sed -n 's/^SUITE-RED \(.*\)$/{"suite":"\1","command":"run \1","output":"the output of \1"}/p' "$LOCAL_MERGE_QUEUE_GATE_LOG"
+SH
+cat > "$ROOT/n2-alone.sh" <<'SH'
+s="${LOCAL_MERGE_QUEUE_RERUN#run }"; echo "alone $s" >> "$ROOT/n2-gate.log"
+grep -qx "$s" "$ROOT/n2-sick" 2>/dev/null && exit 1
+grep -qx "$s" "$ROOT/n2-sick2" 2>/dev/null && [ "$(grep -cx "alone $s" "$ROOT/n2-gate.log")" -gt 1 ] && exit 1
+[ "$s" != test/broken ]
+SH
+n2_config () { r3_config n2 "\"batch\": {\"max\": 8}, \"githubRepo\": \"o/r\", \"knownRedRefuse\": \"safety.txt\", \"gate\": [\"bash $ROOT/n2-gate.sh type\", \"bash $ROOT/n2-gate.sh suites\"], \"rerun\": { \"failed\": \"bash $ROOT/n2-failed.sh\", \"alone\": \"bash $ROOT/n2-alone.sh\" }"; }
+n2_config
+( cd "$ROOT/n2" && printf '# guarded\ntest/words\n' > safety.txt && git add -A && git commit -qm safety && git push -q origin main )
+n2_land () { : > "$ROOT/n2-gate.log"; out=$($LOCAL_MERGE_QUEUE land n2 2>&1); rc=$?; rm -f "$ROOT/n2-red" "$ROOT/n2-sick" "$ROOT/n2-sick2" "$ROOT/n2-type-red"; }
+n2_two () { r3_branch n2 $1-1 $1-1.txt=1; r3_branch n2 $1-2 $1-2.txt=2; r3_queue n2 $1-1 $1-2; }
+n2_alone () { grep -c "^alone $1\$" "$ROOT/n2-gate.log"; }
+n2_suites () { grep -c "^gate-run .* suites" "$ROOT/n2-gate.log"; }
+n2_clear () { local b; for b in "$@"; do $LOCAL_MERGE_QUEUE dequeue $b --repo n2 >/dev/null 2>&1; done; }
+n2_two a; echo test/slow > "$ROOT/n2-red"; n2_land
+check "a suite that fails in the gate and passes alone twice: one gate, and the batch lands" '[[ $rc == 0 && "$(n2_suites)" == 1 && "$(n2_alone test/slow)" == 2 && "$out" == *"landed 2 entries on main in one push"* ]] && r3_main_eq n2'
+check "…the gate's own output is still in the run's output"                      '[[ "$out" == *"SUITE-RED test/slow"* ]]'
+check "…the failure is filed as an issue with its output"                        'grep -q "^title: test/slow: fails now and then" "$ROOT/n2-gh.log" && grep -q "the output of test/slow" "$ROOT/n2-gh.log"'
+check "…and kept in the queue's record, and said as the run ends"                '[[ "$(node -p "JSON.parse(require(\"fs\").readFileSync(process.env.LOCAL_MERGE_QUEUE_STATE+\"/flakes.json\")).map(f=>f.suite+\"#\"+f.issue).join()")" == "test/slow#77" && "$out" == *flaky*"test/slow at "*"o/r#77"* ]]'
+: > "$ROOT/n2-gh.log"; n2_two b; echo test/slow > "$ROOT/n2-red"; n2_land
+check "an ordinary suite may flake again: it lands, and the same issue gets a comment" '[[ $rc == 0 && "$(n2_suites)" == 1 ]] && grep -q "^issue comment 77" "$ROOT/n2-gh.log" && ! grep -q "^issue create" "$ROOT/n2-gh.log"'
+
+n2_two c; echo test/words > "$ROOT/n2-red"; n2_land
+check "a guarded suite's first flake runs alone twice and lands"                 '[[ $rc == 0 && "$(n2_alone test/words)" == 2 && "$out" == *"landed 2 entries"* ]]'
+n2_two d; tip=$(git -C "$ROOT/n2-origin.git" rev-parse main); echo test/words > "$ROOT/n2-red"; n2_land
+check "its second flake within seven days stops the landing: nothing landed, no second gate, exit 2" '[[ $rc == 2 && "$out" == *"LANDING STOPPED"*"second flake of a guarded suite in 7 days"* && "$(n2_suites)" == 1 && "$(git -C "$ROOT/n2-origin.git" rev-parse main)" == "$tip" ]]'
+check "…the entries stay approved"                                               '[[ "$(r3_qinfo)" == "d-1:approved,d-2:approved" ]]'
+node -e 'const f=process.env.LOCAL_MERGE_QUEUE_STATE+"/flakes.json",fs=require("fs"),a=JSON.parse(fs.readFileSync(f));for(const x of a)x.at=new Date(Date.now()-8*864e5).toISOString();fs.writeFileSync(f,JSON.stringify(a))'
+echo test/words > "$ROOT/n2-red"; n2_land
+check "eight days later it is a first flake again"                               '[[ $rc == 0 && "$out" == *"landed 2 entries"* ]]'
+
+# One entry alone, so a red stalls it: the reds no second run may clear.
+n2_one () { r3_branch n2 $1 $1.txt=1; r3_queue n2 $1; }
+n2_one e; echo test/slow > "$ROOT/n2-red"; echo test/slow > "$ROOT/n2-sick"; n2_land
+check "a suite that fails again alone is red after one more run, and the entry stalls" '[[ $rc == 2 && "$(n2_alone test/slow)" == 1 && "$out" == *"failed again alone: test/slow"* && "$(r3_qinfo)" == "e:stalled" ]]'
+n2_clear e; n2_one f; echo test/slow > "$ROOT/n2-red"; echo test/slow > "$ROOT/n2-sick2"; n2_land
+check "one green and one red alone is red"                                       '[[ $rc == 2 && "$(n2_alone test/slow)" == 2 && "$(r3_qinfo)" == "f:stalled" ]]'
+n2_clear f; n2_one g; touch "$ROOT/n2-type-red"; n2_land
+check "a red typecheck is never run again"                                       '[[ $rc == 2 && "$(grep -c "gate-run .* type" "$ROOT/n2-gate.log")" == 1 && "$(grep -c "^alone" "$ROOT/n2-gate.log")" == 0 && "$out" == *"no suite runs again alone: a typecheck has no suites"* ]]'
+n2_clear g; n2_one h; echo "test/a test/b test/c test/d" > "$ROOT/n2-red"; n2_land
+check "four failed suites are breakage: none runs again"                         '[[ $rc == 2 && "$(grep -c "^alone" "$ROOT/n2-gate.log")" == 0 && "$out" == *"4 suites failed, more than 3"* ]]'
+n2_clear h; n2_one i; echo test/slow > "$ROOT/n2-red"; git -C "$ROOT/n2" mv safety.txt safe.txt; git -C "$ROOT/n2" commit -qm "no list"; git -C "$ROOT/n2" push -q origin main; n2_land
+check "without the guarded list nothing can be cleared"                          '[[ $rc == 2 && "$out" == *"safety.txt cannot be read"* ]]'
+n2_clear i; git -C "$ROOT/n2" mv safe.txt safety.txt; git -C "$ROOT/n2" commit -qm "the list again"; git -C "$ROOT/n2" push -q origin main
+n2_one j; echo test/other > "$ROOT/n2-red"; touch "$ROOT/n2-gh-down"; n2_land; rm "$ROOT/n2-gh-down"
+check "a GitHub that does not answer costs the issue and not the landing, and the run says so" '[[ $rc == 0 && "$out" == *"test/other at "*"NO ISSUE COULD BE WRITTEN"* && -n "$(ls "$LOCAL_MERGE_QUEUE_STATE/flakes" | grep test_other)" ]]'
+r3_config n2 '"gate": ["true"], "rerun": { "failed": "true" }'; out=$($LOCAL_MERGE_QUEUE status 2>&1); rc=$?
+check "a rerun with one command is a config error"                               '[[ $rc != 0 && "$out" == *"\"rerun\" needs two commands"* ]]'
+export PATH="$N2_SAVED_PATH"
+
+echo
+echo "── a landing never pays twice · a red batch is split in half ──"
+r3_init n3
+cat > "$ROOT/n3-gate.sh" <<'SH'
+echo "$(ls z* | tr '\n' ' ')" >> "$ROOT/n3-gate.log"
+! ls | grep -q bad
+SH
+r3_config n3 "\"batch\": {\"max\": 8}, \"gate\": [\"bash $ROOT/n3-gate.sh\"]"
+n3_land () { : > "$ROOT/n3-gate.log"; out=$($LOCAL_MERGE_QUEUE land n3 2>&1); rc=$?; n3g=$(tr '\n' '|' < "$ROOT/n3-gate.log"); }
+for b in z1 z2 z4 z5 z6 z7 z8; do r3_branch n3 $b $b.txt=1; done; r3_branch n3 z3 z3.txt=1 bad.txt=1
+r3_queue n3 z1 z2 z3 z4 z5 z6 z7 z8; n3_land
+check "eight entries, the third red: the halves that hold it are split, and it alone stalls"  '[[ $rc == 2 && "$(r3_qinfo)" == "z3:stalled,z4:approved,z5:approved,z6:approved,z7:approved,z8:approved" && -f "$ROOT/n3/z1.txt" && -f "$ROOT/n3/z2.txt" ]] && r3_main_eq n3'
+check "…after five gates: eight, four, the green pair that lands, the red pair, the one"       '[[ "$(grep -c . "$ROOT/n3-gate.log")" == 5 && "$n3g" == *"|z1.txt z2.txt z3.txt z4.txt |z1.txt z2.txt |z1.txt z2.txt z3.txt z4.txt |z1.txt z2.txt z3.txt |" ]]'
+check "…and the run says each split"                                                           '[[ "$out" == *"Splitting it in half: z1, z2, z3, z4; then z5, z6, z7, z8."*"Splitting it in half: z1, z2; then z3, z4."*"Splitting it in half: z3; then z4."* ]]'
+$LOCAL_MERGE_QUEUE dequeue z3 --repo n3 >/dev/null 2>&1; n3_land
+check "without the red one the rest land as one batch, one gate"                               '[[ $rc == 0 && "$(grep -c . "$ROOT/n3-gate.log")" == 1 && "$(r3_qinfo)" == "" ]] && r3_main_eq n3'
+
+echo
+echo "── a landing never pays twice · land and resume make the machine quiet themselves ──"
+r3_init n4
+cat > "$ROOT/n4-quiet.sh" <<'SH'
+echo "$1 $LOCAL_MERGE_QUEUE_LANDING $([ "$LOCAL_MERGE_QUEUE_PID" -gt 1 ] && echo pid)" >> "$ROOT/n4-gate.log"
+[ "$1" = end ] || [ ! -e "$ROOT/n4-taken" ]
+SH
+r3_config n4 "\"batch\": {\"max\": 8}, \"gate\": [\"$(r3_gate_step n4)\"], \"quiet\": { \"start\": \"bash $ROOT/n4-quiet.sh start\", \"end\": \"bash $ROOT/n4-quiet.sh end\" }"
+n4_log () { sed 's/gate-run.*/gate/' "$ROOT/n4-gate.log" | tr '\n' '|'; }
+r3_branch n4 q1 q1.txt=1; r3_branch n4 q2 q2.txt=1; r3_queue n4 q1 q2; touch "$ROOT/n4-taken"
+out=$($LOCAL_MERGE_QUEUE land n4 2>&1); rc=$?
+check "a machine somebody else holds: no gate, nothing landed, the entries as they were" '[[ $rc == 1 && "$(r3_gates n4)" == 0 && "$out" == *"no gate starts"* && "$(r3_qinfo)" == "q1:approved,q2:approved" && ! -e "$LOCAL_MERGE_QUEUE_STATE/locks/n4" ]]'
+rm "$ROOT/n4-taken"; : > "$ROOT/n4-gate.log"; $LOCAL_MERGE_QUEUE land n4 >/dev/null 2>&1
+check "a batch: start before the gate, end once after, both told what lands"            '[[ "$(n4_log)" == "start n4: q1, q2 pid|gate|end n4: q1, q2 pid|" && "$(r3_qinfo)" == "" ]]'
+r3_branch n4 q3 q3.txt=1; r3_queue n4 q3; touch "$ROOT/n4-fail"; $LOCAL_MERGE_QUEUE land n4 >/dev/null 2>&1; rm "$ROOT/n4-fail"
+: > "$ROOT/n4-gate.log"; $LOCAL_MERGE_QUEUE resume n4 >/dev/null 2>&1; rc=$?
+check "resume does the same, with no step by hand"                                      '[[ $rc == 0 && "$(n4_log)" == "start n4: q3 pid|gate|end n4: q3 pid|" ]]'
+r3_branch n4 q4 q4.txt=1; r3_queue n4 q4; : > "$ROOT/n4-gate.log"; r3_hold n4
+$LOCAL_MERGE_QUEUE land n4 >/dev/null 2>&1 & BG=$!
+r3_wait "$ROOT/n4-gate-started"; kill -TERM $BG; wait $BG 2>/dev/null; r3_unhold n4
+check "a run that is stopped gives the machine back"                                    '[[ "$(n4_log)" == *"|end n4: q4 pid|" ]]'
+# ONCE-END
 
 
 echo

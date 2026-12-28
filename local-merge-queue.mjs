@@ -199,7 +199,10 @@ for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) 
 // counts as failed, with `gateTimedOut` set for the caller to say so. A gate that hangs
 // would otherwise hold the landing lock for ever, since a live holder is never broken.
 let gateTimedOut = false
-function runGate (cmd, cwd, env = {}, { timeoutMs = 0 } = {}) {
+// `log` names a file that gets the step's output, which is copied to this run's own output as it
+// grows. The step writes to the file itself, never to a pipe: a process it leaves behind would hold
+// a pipe open, and the step would never end.
+function runGate (cmd, cwd, env = {}, { timeoutMs = 0, log = null } = {}) {
   return new Promise(resolve => {
     gateTimedOut = false
     // Once a signal has come in, nothing more is started and nothing downstream of a
@@ -212,14 +215,16 @@ function runGate (cmd, cwd, env = {}, { timeoutMs = 0 } = {}) {
     // it. `nice` execs bash, so the child's pid and process group are bash's own.
     // LOCAL_MERGE_QUEUE_GATE_NICE=0 runs the gate at normal priority.
     const nice = String(process.env.LOCAL_MERGE_QUEUE_GATE_NICE ?? '15')
+    const tail = log ? followLog(log) : null
+    const opts = { cwd, stdio: tail ? ['inherit', tail.fd, tail.fd] : 'inherit', env: { ...process.env, ...env }, detached: true }
     const child = nice === '0'
-      ? spawn('bash', ['-lc', cmd], { cwd, stdio: 'inherit', env: { ...process.env, ...env }, detached: true })
-      : spawn('nice', ['-n', nice, 'bash', '-lc', cmd], { cwd, stdio: 'inherit', env: { ...process.env, ...env }, detached: true })
+      ? spawn('bash', ['-lc', cmd], opts)
+      : spawn('nice', ['-n', nice, 'bash', '-lc', cmd], opts)
     gateGroups.add(child.pid)
     noteGateGroup(child.pid)
     let timedOut = false
     let timer = null
-    const finish = ok => { clearTimeout(timer); gateGroups.delete(child.pid); noteGateGroup(null); if (!signalled) resolve(ok) }
+    const finish = ok => { clearTimeout(timer); tail?.end(); gateGroups.delete(child.pid); noteGateGroup(null); if (!signalled) resolve(ok) }
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true
@@ -242,6 +247,16 @@ function runGate (cmd, cwd, env = {}, { timeoutMs = 0 } = {}) {
       }, 100)
     })
   })
+}
+
+function followLog (file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const fd = fs.openSync(file, 'w')
+  const from = fs.openSync(file, 'r')
+  const buf = Buffer.alloc(1 << 16)
+  const copy = () => { for (let n; (n = fs.readSync(from, buf, 0, buf.length, null)) > 0;) process.stdout.write(Buffer.from(buf.subarray(0, n))) }
+  const timer = setInterval(copy, 250)
+  return { fd, end: () => { clearInterval(timer); copy(); fs.closeSync(fd); fs.closeSync(from) } }
 }
 
 const fmtMinutes = m => {
@@ -329,6 +344,7 @@ function loadConfig () {
     repo.mainBranch ||= 'main'
     repo.lanes = loadLanes(key, repo)
     checkHoldBack(key, repo)
+    checkUntested(key, repo)
     checkBatch(key, repo)
     checkTimeout(key, repo)
   }
@@ -343,6 +359,17 @@ function checkHoldBack (key, repo) {
   if (!Array.isArray(v) || !v.every(x => typeof x === 'string' && x)) die(`repo "${key}": "holdBack" must be an array of branch names`)
   if (v.includes(repo.mainBranch)) die(`repo "${key}": "holdBack" names "${repo.mainBranch}", the branch this entry lands on`)
 }
+
+// `untestedPaths`: the files (or, ending in "/", folders) no lane's gate reads, named by hand. A
+// commit on `mainBranch` that changes only these while a batch is gated does not void the gate.
+function checkUntested (key, repo) {
+  repo.untestedPaths ??= []
+  const v = repo.untestedPaths
+  if (!Array.isArray(v) || !v.every(x => typeof x === 'string' && x && x !== '/' && !path.isAbsolute(x) && !/[*?[]/.test(x) && !x.split('/').includes('..'))) {
+    die(`repo "${key}": "untestedPaths" must be an array of files or folders ("data/") inside the repository, with no pattern in them`)
+  }
+}
+const isUntested = (repo, p) => repo.untestedPaths.some(u => p === u || (u.endsWith('/') && p.startsWith(u)))
 
 // `gateTimeoutMinutes`: how long one setup step, gate step or final check may run, at repo
 // level or (overriding it) inside a lane. A positive number; fractions are allowed.
@@ -404,7 +431,7 @@ function batchFor (repo, args) {
 // Everything after this function reads `repo.lanes` and never the repo-level
 // keys, which is what makes a repo without `lanes` behave exactly as it did
 // before lanes existed.
-const LANE_KEYS = ['setupWhen', 'setup', 'gate', 'gateEnv', 'gateModifies', 'finalCheck', 'protectedPaths', 'deploy', 'reach']
+const LANE_KEYS = ['setupWhen', 'setup', 'gate', 'gateEnv', 'rerun', 'quiet', 'gateModifies', 'finalCheck', 'protectedPaths', 'deploy', 'reach']
 
 function loadLanes (key, repo) {
   if (repo.lanes === undefined) {
@@ -413,6 +440,8 @@ function loadLanes (key, repo) {
     for (const k of LANE_KEYS) delete repo[k]
     repo.shared = []
     checkGateModifies(key, key, lane)
+    checkRerun(key, key, lane)
+    checkQuiet(key, key, lane)
     return { [key]: finishLane(lane) }
   }
   if (!repo.lanes || typeof repo.lanes !== 'object' || Array.isArray(repo.lanes) || !Object.keys(repo.lanes).length) {
@@ -446,6 +475,8 @@ function loadLanes (key, repo) {
     if (lanes[name].paths === undefined) lanes[name].paths = []
     checkReach(key, name, lanes[name])
     checkGateModifies(key, name, lanes[name])
+    checkRerun(key, name, lanes[name])
+    checkQuiet(key, name, lanes[name])
   }
   return lanes
 }
@@ -476,6 +507,25 @@ function checkGateModifies (key, name, lane) {
   if (!Array.isArray(v) || !v.every(x => typeof x === 'string' && x && !path.isAbsolute(x) && !x.split('/').includes('..'))) {
     die(`repo "${key}": lane "${name}": gateModifies must be an array of relative path prefixes inside the repository, with no ".."`)
   }
+}
+
+// `rerun`: how the failed suites of a red gate step run again alone (see `gateStep`). `failed`
+// names them, `alone` runs one, and more than `max` of them (3) is breakage and never run again.
+const RERUN_MAX = 3
+function checkRerun (key, name, lane) {
+  const r = lane.rerun
+  if (r === undefined) return
+  const command = v => typeof v === 'string' && v.trim()
+  if (!r || typeof r !== 'object' || !command(r.failed) || !command(r.alone) || (r.max !== undefined && (!Number.isInteger(r.max) || r.max < 1))) {
+    die(`repo "${key}": lane "${name}": "rerun" needs two commands, "failed" (names the suites that failed) and "alone" (runs one of them), and may have a "max" of 1 or more`)
+  }
+}
+
+// `quiet`: how a run keeps the machine to itself while this lane's gate runs (see `quietFor`).
+function checkQuiet (key, name, lane) {
+  const q = lane.quiet
+  const command = v => typeof v === 'string' && v.trim()
+  if (q !== undefined && !(q && command(q.start) && command(q.end))) die(`repo "${key}": lane "${name}": "quiet" needs two commands, "start" and "end"`)
 }
 
 function finishLane (lane) {
@@ -1407,18 +1457,19 @@ function inspectMovedMain (repo, gatedLanes, wt, base) {
     const subject = gitTry(['log', '-1', '--format=%s', sha], repo.checkout).out
     const raw = spawnSync('git', ['diff-tree', '-m', '--root', '-r', '--name-only', '--no-commit-id', '-z', sha], { cwd: repo.checkout, encoding: 'utf8' })
     const paths = [...new Set((raw.stdout || '').split('\0').filter(Boolean))]
+    const tested = paths.filter(p => !isUntested(repo, p))
     const inside = []                              // how this commit touches what the gate covered
-    for (const p of paths) {
+    for (const p of tested) {
       for (const n of lanesForPath(repo, p).filter(n => gatedLanes.includes(n))) {
         if (!inside.some(i => i.lane === n && i.how === 'touches')) inside.push({ lane: n, how: 'touches', path: p })
       }
     }
-    if (paths.length) {
+    if (tested.length) {
       for (const n of gatedLanes) {
         const r = repo.lanes[n].reach
         if (!r || inside.some(i => i.lane === n)) continue
-        const res = spawnSync('bash', ['-c', r.when], { cwd: wt, input: paths.join('\n') + '\n', encoding: 'utf8', env: process.env })
-        if (res.status !== 1) inside.push({ lane: n, how: 'reaches', path: paths.join(', ') })   // 0 = reached; anything else could not answer, so it counts
+        const res = spawnSync('bash', ['-c', r.when], { cwd: wt, input: tested.join('\n') + '\n', encoding: 'utf8', env: process.env })
+        if (res.status !== 1) inside.push({ lane: n, how: 'reaches', path: tested.join(', ') })   // 0 = reached; anything else could not answer, so it counts
       }
     }
     return { sha: gitTry(['log', '-1', '--format=%h', sha], repo.checkout).out, subject, paths, inside }
@@ -1609,6 +1660,161 @@ function announceKnownRed (repo, { write = true } = {}) {
     fs.writeFileSync(file, active.map(e => [e.suite, e.issue, e.expires].join('\t')).join('\n') + '\n')
     process.env.LOCAL_MERGE_QUEUE_KNOWN_RED = file
   }
+}
+
+// ─── the machine is quiet while a gate runs ───────────────────────────────────
+
+// A GATE BESIDE OTHER HEAVY WORK FAILS ON TIMING, and a session that had to set a hold by hand
+// before `resume` forgot it. So a lane's `quiet.start` runs before each of its gates, in `land` and
+// in `resume`: it makes the machine quiet, or exits non-zero when somebody else holds it, which ends
+// the run with nothing landed. It is told the run's pid and what is landing, and answers at once
+// when this run holds the machine already. `quiet.end` runs once, however the run ends.
+const quietEnds = new Set()
+async function quietFor (repo, laneNames, cwd, what) {
+  for (const q of laneNames.map(n => repo.lanes[n].quiet).filter(Boolean)) {
+    const env = { LOCAL_MERGE_QUEUE_PID: String(process.pid), LOCAL_MERGE_QUEUE_LANDING: `${repo.key}: ${what}` }
+    if (!quietEnds.has(q.end)) {
+      quietEnds.add(q.end)
+      onExit(() => spawnSync('bash', ['-lc', q.end], { cwd: repo.checkout, stdio: 'inherit', timeout: 60000, env: { ...process.env, ...env } }))
+    }
+    if (!await runGate(q.start, cwd, env)) die(`no gate starts, because the machine could not be made quiet (its reason is above). Nothing of ${what} has landed, and the entries keep their place.`)
+  }
+}
+
+// ─── a failed suite runs again, alone ─────────────────────────────────────────
+
+/**
+ * ONE SUITE THAT FAILS NOW AND THEN MUST NOT COST A WHOLE GATE, AND MUST NOT BE FORGOTTEN EITHER.
+ *
+ * A gate of hundreds of suites on a loaded machine goes red on a suite that passes when it runs
+ * alone, and running the gate again asks the same question at the price of every other suite. So
+ * each failed suite of a red step runs again alone, twice. Two greens clear it, and the queue keeps
+ * the failure: in its own record, with the output, and on the suite's issue. A suite that fails
+ * again alone is red, and so is the step.
+ *
+ * The queue does not know what a suite is, so the lane's `rerun` says it, with two commands that
+ * run where the gate ran:
+ * - `failed` reads what the step left ($LOCAL_MERGE_QUEUE_GATE_LOG, its output;
+ *   $LOCAL_MERGE_QUEUE_GATE_STEP; $LOCAL_MERGE_QUEUE_GATE_STARTED, in ms) and prints one JSON object
+ *   a line, { "suite", "command", "output" }, for each failed suite. It exits 0 only when those
+ *   suites are the whole reason the step is red. Anything else, a typecheck or a build included, is
+ *   a red no second run may clear.
+ * - `alone` runs the command in $LOCAL_MERGE_QUEUE_RERUN, one line `failed` printed.
+ *
+ * A SUITE ON THE `knownRedRefuse` LIST IS CLEARED ONCE IN SEVEN DAYS: a
+ * second flake in that time stops the landing, because a rare failure there may be a rare loss.
+ */
+const FLAKE_DAYS = 7
+const FLAKES_PATH = path.join(STATE_DIR, 'flakes.json')
+const flakesNow = []                   // what this run cleared, printed again as it ends
+
+// Runs one gate step of lane `name`. Null when it passed, or every suite it failed passed alone
+// twice; else { hung, stop, why }, `stop` when a guarded suite flaked for the second time.
+async function gateStep (repo, name, step, cwd) {
+  const lane = repo.lanes[name]
+  const env = lane.gateEnv || {}
+  const timeoutMs = gateTimeoutMs(repo, name)
+  const log = lane.rerun ? path.join(STATE_DIR, 'gate-logs', `${repo.key}.log`) : null
+  const started = Date.now()
+  if (await runGate(step, cwd, env, { timeoutMs, log })) return null
+  const red = (why = '', stop = false) => ({ hung: false, stop, why })
+  if (gateTimedOut) return { hung: true, stop: false, why: '' }
+  if (!lane.rerun) return red()
+
+  const ask = spawnSync('bash', ['-lc', lane.rerun.failed], { cwd, encoding: 'utf8', timeout: 120000, maxBuffer: 1 << 28,
+    env: { ...process.env, ...env, LOCAL_MERGE_QUEUE_GATE_LOG: log, LOCAL_MERGE_QUEUE_GATE_STEP: step, LOCAL_MERGE_QUEUE_GATE_STARTED: String(started) } })
+  let failed = null
+  try { failed = ask.stdout.split('\n').filter(l => l.trim()).map(l => JSON.parse(l)) } catch { /* not an answer */ }
+  const max = lane.rerun.max ?? RERUN_MAX
+  const no = ask.status !== 0 ? (ask.stderr || '').trim() || `the "failed" command exited ${ask.status}`
+    : !failed?.length || !failed.every(f => f && f.suite && f.command) ? 'the "failed" command named no suite'
+      : failed.length > max ? `${failed.length} suites failed, more than ${max}, which is breakage and not chance`
+        : null
+  if (no) { console.log(yellow(`  no suite runs again alone: ${no}`)); return red() }
+
+  // Every failed suite gets its answer, after a red one too: the next gate should not have to find it.
+  const guarded = guardedSuites(repo, cwd)
+  if (guarded.error) { console.log(yellow(`  no suite runs again alone: ${guarded.error}`)); return red() }
+  const flaky = []
+  const again = []
+  for (const f of failed) {
+    let greens = 0
+    while (greens < 2) {
+      console.log(yellow(`\n  ${f.suite} failed: running it again alone (${greens + 1} of 2): ${f.command}`))
+      if (!await runGate(lane.rerun.alone, cwd, { ...env, LOCAL_MERGE_QUEUE_RERUN: f.command }, { timeoutMs })) break
+      greens++
+    }
+    (greens === 2 ? flaky : again).push(f)
+  }
+  const at = Date.now()
+  const before = readJSON(FLAKES_PATH, []).filter(x => x.repo === flakeRepo(repo) && at - Date.parse(x.at) < FLAKE_DAYS * 86400000)
+  const second = [...new Set(flaky.map(f => f.suite))].filter(s => guarded.has(s) && before.some(x => x.suite === s))
+  for (const f of flaky) recordFlake(repo, f, cwd, second.includes(f.suite))
+  const still = again.length ? `; failed again alone: ${[...new Set(again.map(f => f.suite))].join(', ')}` : ''
+  if (second.length) return red(`; ${second.join(', ')} passed alone, but it is the second flake of a guarded suite in ${FLAKE_DAYS} days, which stops the landing until somebody has read both${still}`, true)
+  if (still) return red(still)
+  console.log(green(`\n  ${flaky.map(f => f.suite).join(', ')} passed alone twice, so the gate step counts as passed: ${step}`))
+  return null
+}
+
+// The suites a second flake stops the landing for: the `knownRedRefuse` list as the main branch has
+// it and as the gated tree has it, so a branch that takes a suite off the list is still held to it.
+function guardedSuites (repo, cwd) {
+  const out = new Set()
+  if (!repo.knownRedRefuse) return out
+  for (const dir of [repo.checkout, cwd]) {
+    let text
+    try { text = fs.readFileSync(path.join(dir, repo.knownRedRefuse), 'utf8') } catch { return { error: `${repo.knownRedRefuse} cannot be read in ${dir}` } }
+    for (const l of text.split('\n')) if (l.trim() && !l.trim().startsWith('#')) out.add(l.trim())
+  }
+  return out
+}
+
+// Two entries of one repository (two long-lived branches) share their flakes: the suite is the same.
+const flakeRepo = repo => repo.githubRepo || repo.key
+
+function recordFlake (repo, f, cwd, second) {
+  const at = nowISO()
+  const commit = gitTry(['rev-parse', '--short=9', 'HEAD'], cwd).out
+  const log = path.join(STATE_DIR, 'flakes', `${at.replace(/[:.]/g, '-')}-${f.suite.replace(/[^\w.-]+/g, '_')}.log`)
+  fs.mkdirSync(path.dirname(log), { recursive: true })
+  fs.writeFileSync(log, f.output || '(no output was recorded)\n')
+  const all = readJSON(FLAKES_PATH, [])
+  const known = all.filter(x => x.repo === flakeRepo(repo) && x.suite === f.suite && x.issue).pop()?.issue
+  const issue = fileFlake(repo, f, known, `\`${f.command}\` failed in the landing gate of \`${repo.key}\` at ${commit} (${at}) and then passed alone twice.` +
+    (second ? ` It is the second flake of this suite within ${FLAKE_DAYS} days, so the landing stopped.` : ''))
+  writeJSON(FLAKES_PATH, [...all, { repo: flakeRepo(repo), suite: f.suite, command: f.command, at, commit, log, issue }])
+  if (!flakesNow.length) {
+    onExit(() => {
+      console.log(yellow(`\n${bold('flaky')} failed in a gate of this run and passed alone twice:`))
+      for (const l of flakesNow) console.log(yellow(`  · ${l}`))
+    })
+  }
+  flakesNow.push(`${f.suite} at ${commit} — ${issue ? `${repo.githubRepo}#${issue}` : repo.githubRepo ? 'NO ISSUE COULD BE WRITTEN, file one by hand' : 'no github repo configured'} — ${log}`)
+}
+
+// Puts a flake on the suite's open issue, or files one; returns its number, or null. An issue is the
+// suite's when its title begins with the suite's name, with or without folder and extension. A
+// GitHub that does not answer costs the comment and not the landing: the record above has it.
+function fileFlake (repo, f, known, line) {
+  if (!repo.githubRepo) return null
+  const gh = (args, input) => spawnSync('gh', args, { encoding: 'utf8', input, timeout: 60000 })
+  const R = ['-R', repo.githubRepo]
+  const text = f.output || ''
+  const cut = text.length > 20000
+  const body = `${line}\n\n${cut ? 'The end of its output' : 'Its output'}:\n\n~~~~text\n${(cut ? text.slice(-20000) : text).replaceAll('~~~~', '~~~').trimEnd()}\n~~~~\n`
+  const stem = path.basename(f.suite).split('.')[0]
+  let found = null
+  const list = gh(['issue', 'list', ...R, '--state', 'open', '--search', `${stem} in:title`, '--limit', '50', '--json', 'number,title'])
+  if (list.status !== 0) return null
+  try {
+    const open = JSON.parse(list.stdout || '[]')
+    const named = new RegExp(`^(?:\\S*/)?${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`)
+    found = open.find(i => i.number === known) || open.find(i => named.test(i.title)) || null
+  } catch { return null }
+  if (found) return gh(['issue', 'comment', String(found.number), ...R, '--body-file', '-'], body).status === 0 ? found.number : null
+  const made = gh(['issue', 'create', ...R, '--title', `${f.suite}: fails now and then in the landing gate, passes alone`, '--body-file', '-'], body)
+  return made.status === 0 ? Number(/\/issues\/(\d+)/.exec(made.stdout)?.[1]) || null : null
 }
 
 // ─── one deploy per landing run, not one per branch ───────────────────────────────
@@ -1807,13 +2013,15 @@ ${behind} If this branch should leave the queue instead, \`local-merge-queue deq
 //   4. Green: the entries land through the ordinary path, one after another, with
 //      their gate skipped, each checked against the tree the batch gated.
 //      Red, a conflict, or any error: nothing was pushed, the candidate is
-//      dropped, and the entries land one at a time, so the entry that fails is
-//      the one that stalls.
+//      dropped, and the batch is split in half. Each half is a batch of its own,
+//      and an entry left alone lands by itself, so the one that fails is the one
+//      that stalls. A candidate that went stale (`main` or an entry moved during
+//      its gate) was not red: the batch is built again whole, once.
 // `published` names the entries whose rebased tips were already pushed to origin when the
 // batch failed (a failure at the push of `main` or after the first publish), so that the
 // message can say the remote branches were rewritten.
 class BatchFailure extends Error {
-  constructor (message, published = []) { super(message); this.published = published }
+  constructor (message, published = [], { stale = false } = {}) { super(message); this.published = published; this.stale = stale }
 }
 
 // The lanes an entry carries as a batch sees them, `~` marking one it only reached. A one-lane
@@ -1859,7 +2067,8 @@ function batchBlocker (repo, e, tip) {
 // The entries a batch starting at `first` would hold, in queue order, or null. The array carries
 // `parts`, each entry's lanes as read now. Reads the queue and the branches, and writes nothing,
 // so a dry run can ask.
-function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGated, max }) {
+// `half` maps an entry of a batch that failed to the half it is in: a batch never reaches past it.
+function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGated, max, half = new Map() }) {
   if (first.status !== 'approved' || noBatch.has(first.branch) || preGated.has(first.branch)) return null
   const queued = new Map(q.entries.map(e => [`${e.repo}:${e.branch}`, e]))
   const sim = new Set(simulated)
@@ -1869,7 +2078,7 @@ function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGat
     const e = q.entries[i]
     if (e.repo !== key) continue
     if (e !== first) {
-      if (noBatch.has(e.branch) || preGated.has(e.branch)) break
+      if (noBatch.has(e.branch) || preGated.has(e.branch) || half.get(e.branch) !== half.get(first.branch)) break
       if (!eligible(cfg, e, key, { queued, simulated: sim, resuming: false, held, quiet: true })) break
     }
     if (batchBlocker(repo, e, repo.mainBranch)) break
@@ -2002,70 +2211,74 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
     info.set(e.branch, { branchSha, remoteSha: remote.ok ? remote.out : '' })
   }
 
-  const bw = ensureBatchWorktree(repo, base)
+  let bw
   const nohooks = ['-c', 'core.hooksPath=/dev/null']
   const must = (args, what) => { const r = gitTry([...nohooks, ...args], bw); if (!r.ok) throw new BatchFailure(`${what}: ${r.err || r.out}`); return r }
-  const sim = new Set(names)
-  // Each entry's lanes as `formBatch` read them. The merge commit of an entry carries a lane's deploy
-  // marker when a later entry holds that lane, so the later entries' lanes are needed before they are
-  // rebased; they are checked against the rebased branches below, and a difference fails the batch.
-  const pre = new Map((members.parts || []).map(p => [p.branch, p]))
-  const parts = []                     // each entry's lanes on its rebased branch, in batch order
-  const markerAsks = []                // [{ i, lane, later }]: what each merge's marker decision assumed
-  for (let i = 0; i < members.length; i++) {
-    const e = members[i]
-    const tip = git(['rev-parse', 'HEAD'], bw)
-    must(['checkout', '--detach', info.get(e.branch).branchSha], `could not check out ${e.branch}`)
-    // As in `land`: a branch that already contains the main it lands on is not rebased.
-    if (!gitTry(['merge-base', '--is-ancestor', tip, 'HEAD'], bw).ok) {
-      const rb = gitTry([...nohooks, 'rebase', tip], bw)
-      if (!rb.ok) {
-        const where = gitTry(['diff', '--name-only', '--diff-filter=U'], bw).out.split('\n').filter(Boolean)
-        gitTry(['rebase', '--abort'], bw)
-        const ownerCall = where.some(p => protectedOf(repo).some(pp => p.startsWith(pp)))
-        throw new BatchFailure(`${e.branch} conflicts with the entries before it${where.length ? ` in ${where.join(', ')}` : ''}${ownerCall ? ' (a protected path: the owner\'s call)' : ''}`)
+  // Builds the candidate on `onto` in the batch worktree, and leaves the worktree on it.
+  const build = onto => {
+    bw = ensureBatchWorktree(repo, onto)
+    const sim = new Set(names)
+    // Each entry's lanes as `formBatch` read them. The merge commit of an entry carries a lane's deploy
+    // marker when a later entry holds that lane, so the later entries' lanes are needed before they are
+    // rebased; they are checked against the rebased branches below, and a difference fails the batch.
+    const pre = new Map((members.parts || []).map(p => [p.branch, p]))
+    const parts = []                     // each entry's lanes on its rebased branch, in batch order
+    const markerAsks = []                // [{ i, lane, later }]: what each merge's marker decision assumed
+    for (let i = 0; i < members.length; i++) {
+      const e = members[i]
+      const tip = git(['rev-parse', 'HEAD'], bw)
+      must(['checkout', '--detach', info.get(e.branch).branchSha], `could not check out ${e.branch}`)
+      // As in `land`: a branch that already contains the main it lands on is not rebased.
+      if (!gitTry(['merge-base', '--is-ancestor', tip, 'HEAD'], bw).ok) {
+        const rb = gitTry([...nohooks, 'rebase', tip], bw)
+        if (!rb.ok) {
+          const where = gitTry(['diff', '--name-only', '--diff-filter=U'], bw).out.split('\n').filter(Boolean)
+          gitTry(['rebase', '--abort'], bw)
+          const ownerCall = where.some(p => protectedOf(repo).some(pp => p.startsWith(pp)))
+          throw new BatchFailure(`${e.branch} conflicts with the entries before it${where.length ? ` in ${where.join(', ')}` : ''}${ownerCall ? ' (a protected path: the owner\'s call)' : ''}`)
+        }
       }
+      // The lanes, worked out exactly as `land` does for one entry: on the rebased
+      // branch, before its scaffolding is removed.
+      let k = { run: Object.keys(repo.lanes), reached: [], key: '' }
+      if (multiLane(repo)) {
+        const found = {}
+        const laneNames = lanesOf(repo, bw, git(['rev-parse', 'HEAD'], bw), found, { base: tip, fail: m => { throw new BatchFailure(m) } })
+        k = batchKeyOf(repo, laneNames, found.reached)
+      }
+      if (parts.length && !batchJoins(repo, batchUnion(repo, parts).run, k.run)) throw new BatchFailure(`${e.branch} shares no lane with the entries before it once rebased`)
+      parts.push({ branch: e.branch, run: k.run, reached: k.reached })
+      // The scaffolding goes before the gate sees it, here as in `land`.
+      if (fs.existsSync(path.join(bw, 'BRANCH.md'))) {
+        must(['rm', '-q', 'BRANCH.md'], 'could not remove BRANCH.md')
+        must(['commit', '-q', '-m', 'BRANCH.md goes, as scaffolding does before a merge'], 'could not commit the BRANCH.md removal')
+      }
+      info.get(e.branch).rebasedTip = git(['rev-parse', 'HEAD'], bw)
+      must(['checkout', '--detach', tip], 'could not return to the candidate tip')
+      // The merge commit as `land` writes it: the note, and the deploy marker of each lane the entry
+      // changed (its own lanes, not the batch's) when another entry follows it that holds the lane,
+      // in this batch or behind it in the queue.
+      const markers = []
+      for (const n of k.run.filter(n => repo.lanes[n].deploy?.skipMarker && !k.reached.includes(n))) {
+        const marker = repo.lanes[n].deploy.skipMarker
+        const later = members.slice(i + 1).some(m => (pre.get(m.branch)?.run ?? Object.keys(repo.lanes)).includes(n))
+        markerAsks.push({ i, lane: n, later })
+        const more = later || moreEligibleAfter(cfg, key, e, { queue: null, simulated: sim, resuming: false, held, lane: n })
+        if (more && !markers.includes(marker)) markers.push(marker)
+      }
+      const msg = `Merge ${e.branch}${e.note ? ` — ${e.note}` : ''}${markers.map(m => ` ${m}`).join('')}`
+      const mg = gitTry([...nohooks, 'merge', '--no-ff', '-m', msg, info.get(e.branch).rebasedTip], bw)
+      if (!mg.ok) { gitTry(['merge', '--abort'], bw); throw new BatchFailure(`${e.branch} does not merge onto the entries before it: ${mg.err || mg.out}`) }
     }
-    // The lanes, worked out exactly as `land` does for one entry: on the rebased
-    // branch, before its scaffolding is removed.
-    let k = { run: Object.keys(repo.lanes), reached: [], key: '' }
-    if (multiLane(repo)) {
-      const found = {}
-      const laneNames = lanesOf(repo, bw, git(['rev-parse', 'HEAD'], bw), found, { base: tip, fail: m => { throw new BatchFailure(m) } })
-      k = batchKeyOf(repo, laneNames, found.reached)
+    // The markers were decided from the later entries' lanes as read before the rebase; a rebase that
+    // changed what an entry carries would make a merge carry the wrong marker, so it fails the batch.
+    for (const a of markerAsks) {
+      if (parts.slice(a.i + 1).some(p => p.run.includes(a.lane)) !== a.later) throw new BatchFailure(`the lanes of an entry changed when it was rebased, so the deploy marker of lane ${a.lane} on ${members[a.i].branch}'s merge would be wrong`)
     }
-    if (parts.length && !batchJoins(repo, batchUnion(repo, parts).run, k.run)) throw new BatchFailure(`${e.branch} shares no lane with the entries before it once rebased`)
-    parts.push({ branch: e.branch, run: k.run, reached: k.reached })
-    // The scaffolding goes before the gate sees it, here as in `land`.
-    if (fs.existsSync(path.join(bw, 'BRANCH.md'))) {
-      must(['rm', '-q', 'BRANCH.md'], 'could not remove BRANCH.md')
-      must(['commit', '-q', '-m', 'BRANCH.md goes, as scaffolding does before a merge'], 'could not commit the BRANCH.md removal')
-    }
-    info.get(e.branch).rebasedTip = git(['rev-parse', 'HEAD'], bw)
-    must(['checkout', '--detach', tip], 'could not return to the candidate tip')
-    // The merge commit as `land` writes it: the note, and the deploy marker of each lane the entry
-    // changed (its own lanes, not the batch's) when another entry follows it that holds the lane,
-    // in this batch or behind it in the queue.
-    const markers = []
-    for (const n of k.run.filter(n => repo.lanes[n].deploy?.skipMarker && !k.reached.includes(n))) {
-      const marker = repo.lanes[n].deploy.skipMarker
-      const later = members.slice(i + 1).some(m => (pre.get(m.branch)?.run ?? Object.keys(repo.lanes)).includes(n))
-      markerAsks.push({ i, lane: n, later })
-      const more = later || moreEligibleAfter(cfg, key, e, { queue: null, simulated: sim, resuming: false, held, lane: n })
-      if (more && !markers.includes(marker)) markers.push(marker)
-    }
-    const msg = `Merge ${e.branch}${e.note ? ` — ${e.note}` : ''}${markers.map(m => ` ${m}`).join('')}`
-    const mg = gitTry([...nohooks, 'merge', '--no-ff', '-m', msg, info.get(e.branch).rebasedTip], bw)
-    if (!mg.ok) { gitTry(['merge', '--abort'], bw); throw new BatchFailure(`${e.branch} does not merge onto the entries before it: ${mg.err || mg.out}`) }
+    return { union: batchUnion(repo, parts), sha: git(['rev-parse', 'HEAD'], bw), tree: git(['rev-parse', 'HEAD^{tree}'], bw) }
   }
-  // The markers were decided from the later entries' lanes as read before the rebase; a rebase that
-  // changed what an entry carries would make a merge carry the wrong marker, so it fails the batch.
-  for (const a of markerAsks) {
-    if (parts.slice(a.i + 1).some(p => p.run.includes(a.lane)) !== a.later) throw new BatchFailure(`the lanes of an entry changed when it was rebased, so the deploy marker of lane ${a.lane} on ${members[a.i].branch}'s merge would be wrong`)
-  }
-  const union = batchUnion(repo, parts)
-  const candidate = git(['rev-parse', 'HEAD'], bw)
-  const gatedTree = git(['rev-parse', 'HEAD^{tree}'], bw)
+  const { union, sha: gated, tree: gatedTree } = build(base)
+  let candidate = gated                // what is pushed: the gated commit, unless `main` moved on untested paths alone
   if (multiLane(repo)) console.log(dim(`  lanes gated once: ${union.run.map(n => `${n} (${union.brought[n].map(b => `${b.branch}${b.reached ? '~' : ''}`).join(', ')})`).join('; ')}`))
   console.log(dim(`  batch candidate built on ${base.slice(0, 9)}: ${names.join(', ')} (${candidate.slice(0, 9)})`))
   onBuilt(names)                       // `status` shows the batch for as long as the gate runs
@@ -2084,29 +2297,48 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   const setup = await ensureWorktreeSetup(repo, bw, union.run, { force: changed })
   if (!setup.ok) throw new BatchFailure(`worktree setup ${setup.timedOut ? `timed out after ${fmtMinutes(setup.timeoutMs / 60000)}` : 'failed'}${multiLane(repo) ? ` in lane ${setup.lane}` : ''}: ${setup.failed}`)
   writeJSON(batchMetaPath(repo), { lockfiles: hash })
+  await quietFor(repo, union.run, bw, names.join(', '))
   for (const name of union.run) {
     for (const step of gateStepsFor(repo, { reached: union.reached }, name)) {
       console.log(dim(`  gate: ${step}`))
-      if (!await runGate(step, bw, repo.lanes[name].gateEnv || {}, { timeoutMs: gateTimeoutMs(repo, name) })) {
-        throw new BatchFailure(`the gate${multiLane(repo) ? ` of lane ${name}` : ''} ${gateTimedOut ? `timed out after ${fmtMinutes(gateTimeoutMs(repo, name) / 60000)}` : 'failed'} on the candidate: ${step}`)
+      const failed = await gateStep(repo, name, step, bw)
+      if (failed) {
+        const err = new BatchFailure(`the gate${multiLane(repo) ? ` of lane ${name}` : ''} ${failed.hung ? `timed out after ${fmtMinutes(gateTimeoutMs(repo, name) / 60000)}` : 'failed'} on the candidate: ${step}${failed.why}`)
+        err.stop = failed.stop
+        throw err
       }
     }
   }
 
   // BEFORE ANYTHING IS PUSHED, everything the gate vouched for is checked again.
-  if (git(['rev-parse', 'HEAD'], bw) !== candidate || git(['rev-parse', 'HEAD^{tree}'], bw) !== gatedTree) throw new BatchFailure('the gate moved the batch worktree off the candidate')
+  if (git(['rev-parse', 'HEAD'], bw) !== gated || git(['rev-parse', 'HEAD^{tree}'], bw) !== gatedTree) throw new BatchFailure('the gate moved the batch worktree off the candidate')
   if (!run('git fetch origin --prune', repo.checkout)) throw new BatchFailure('git fetch failed after the gate')
   const now = gitTry(['rev-parse', `origin/${repo.mainBranch}`], repo.checkout)
-  if (!now.ok || now.out !== base || git(['rev-parse', repo.mainBranch], repo.checkout) !== base) throw new BatchFailure(`${repo.mainBranch} moved while the candidate was gated, so the gate result is stale`)
+  const stale = why => new BatchFailure(`${repo.mainBranch} moved while the candidate was gated, so the gate result is stale${why}`, [], { stale: true })
+  if (!now.ok || git(['rev-parse', repo.mainBranch], repo.checkout) !== base) throw stale('')
+  if (now.out !== base) {
+    // `main` MOVED. The gate still vouches for what lands when the same entries, merged on the new
+    // `main`, make the tree it passed on except for files no lane tests. The trees are compared and
+    // not the new commits, so whatever reaches the result by any route is seen.
+    if (!repo.untestedPaths.length) throw stale('')
+    const drift = syncMainWithOrigin(repo)
+    if (drift) throw stale(`: ${drift}`)
+    const again = build(git(['rev-parse', repo.mainBranch], repo.checkout))
+    const differ = git(['diff-tree', '-r', '--no-renames', '--name-only', '-z', gatedTree, again.tree], repo.checkout).split('\0').filter(Boolean)
+    const tested = differ.filter(p => !isUntested(repo, p))
+    if (tested.length) throw stale(` (${tested.slice(0, 3).join(', ')}${tested.length > 3 ? ` and ${tested.length - 3} more` : ''})`)
+    candidate = again.sha
+    console.log(dim(`  ${repo.mainBranch} moved during the gate, on untested paths alone (${differ.join(', ') || 'no file differs'}): merged again as ${candidate.slice(0, 9)}, and the gate's result stands`))
+  }
   for (const e of members) {
     const was = info.get(e.branch)
     const fresh = freshEntry(e)
-    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch was gated`)
+    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch was gated`, [], { stale: true })
     const sha = gitTry(['rev-parse', `refs/heads/${e.branch}`], repo.checkout)
     const remote = gitTry(['rev-parse', '--verify', '-q', `refs/remotes/origin/${e.branch}`], repo.checkout)
     const head = gitTry(['rev-parse', 'HEAD'], e.worktree)
     if (!sha.ok || sha.out !== was.branchSha || (remote.ok ? remote.out : '') !== was.remoteSha || !head.ok || head.out !== was.branchSha || gitTry(['status', '--porcelain'], e.worktree).out) {
-      throw new BatchFailure(`${e.branch} changed while the batch was gated, so the gate did not see what would land`)
+      throw new BatchFailure(`${e.branch} changed while the batch was gated, so the gate did not see what would land`, [], { stale: true })
     }
   }
 
@@ -2123,10 +2355,10 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   // network round trips, and an entry unapproved or dequeued in that time must not land.
   for (const e of members) {
     const fresh = freshEntry(e)
-    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch's tips were being published`, published)
+    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch's tips were being published`, published, { stale: true })
   }
   const push = gitTry(['push', 'origin', `${candidate}:refs/heads/${repo.mainBranch}`], repo.checkout)
-  if (!push.ok) throw new BatchFailure(`origin rejected the push of ${repo.mainBranch}, so nothing has landed: ${push.err}`, published)
+  if (!push.ok) throw new BatchFailure(`origin rejected the push of ${repo.mainBranch}, so nothing has landed: ${push.err}`, published, { stale: true })
 
   // ---- from here the batch has landed; nothing below may throw ----
   const ffm = gitTry(['merge', '--ff-only', candidate], repo.checkout)
@@ -3005,10 +3237,12 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
   let refused = false                  // `resume` found a stalled entry unready, or an entry belongs on another branch
   const targetOk = new Set()           // entries whose target this run has checked (see `targetProblem`)
   // Batched landing (see `runBatch`): in a dry run, the entries it would gate
-  // together; the entries a failed batch sent back to one-at-a-time landing; and
-  // the batches this run landed.
+  // together; the entries that land by themselves; the half each entry of a failed
+  // batch is in; and the batches this run landed.
   const preGated = new Map()
   const noBatch = new Set()
+  const half = new Map()
+  let rebuilt = false                  // a stale batch has been built again
   const batchesRun = []
   // Record a stall in the queue as it stands now. False when the entry was
   // dequeued during the run: nothing is written, and nothing is left to hold the line.
@@ -3071,7 +3305,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
 
       // BATCHED LANDING, WHEN ASKED FOR: gate several entries once, and land them in one push.
       if (batchOpt && !preGated.has(entry.branch) && !noBatch.has(entry.branch)) {
-        const members = formBatch(cfg, repo, key, entry, q2, { simulated, held, noBatch, preGated, max: batchOpt.max })
+        const members = formBatch(cfg, repo, key, entry, q2, { simulated, held, noBatch, preGated, max: batchOpt.max, half })
         if (members) {
           const names = members.map(e => e.branch)
           if (dryRun) {
@@ -3098,13 +3332,23 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
               noteGated(res.lanes, res.gatedTree, { reached: [] })
               continue
             } catch (err) {
-              for (const e of members) noBatch.add(e.branch)
               clearMarks()
+              if (err.stop) {
+                console.error(red(`  LANDING STOPPED: ${err.message}\n  Nothing has landed of ${names.join(', ')}; the entries stay approved.`))
+                return { landed, stopped: true }
+              }
               console.log(red(`  BATCH FAILED: ${err instanceof BatchFailure ? err.message : `unexpected error: ${err.message}`}`))
               const rewrote = err.published?.length
                 ? ` The remote ${err.published.length === 1 ? 'branch' : 'branches'} of ${err.published.join(', ')} already carry ${err.published.length === 1 ? 'its' : 'their'} rebased ${err.published.length === 1 ? 'tip' : 'tips'}: origin's copy was rewritten (the same content; the next landing force-pushes it again with a lease).`
                 : ''
-              console.log(red(`  Nothing has landed and no entry's local branch moved.${rewrote} Falling back to landing ${names.join(', ')} one at a time.`))
+              const again = err.stale && !rebuilt
+              const halves = [names.slice(0, Math.ceil(names.length / 2)), names.slice(Math.ceil(names.length / 2))]
+              if (again) rebuilt = true
+              else for (const h of halves) for (const b of h) { half.set(b, h[0]); if (h.length === 1) noBatch.add(b) }
+              console.log(red(`  Nothing has landed and no entry's local branch moved.${rewrote} ${again
+                ? 'The batch is built and gated again on what is there now.'
+                : `Splitting it in half: ${halves.map(h => h.join(', ')).join('; then ')}.`}`))
+              continue
             }
           }
         }
@@ -3393,25 +3637,28 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
         let gateFailed = null
         let gateLane = null
         let gateHung = false
+        let gateWhy = ''
+        await quietFor(repo, runLanes, wt, entry.branch)
         gate: for (const name of runLanes) {
           for (const step of gateStepsFor(repo, entry, name)) {
             console.log(dim(`  gate: ${step}`))
-            if (!await runGate(step, wt, repo.lanes[name].gateEnv || {}, { timeoutMs: gateTimeoutMs(repo, name) })) { gateOK = false; gateHung = gateTimedOut; gateFailed = step; gateLane = name; break gate }
+            const failed = await gateStep(repo, name, step, wt)
+            if (failed) { gateOK = false; gateHung = failed.hung; gateWhy = failed.why; gateFailed = step; gateLane = name; break gate }
           }
         }
         if (!gateOK) {
           // A multi-lane repo names the lane whose gate failed.
           const inLane = multiLane(repo) ? ` in lane ${gateLane}` : ''
           const hung = `gate timed out after ${fmtMinutes(gateTimeoutMs(repo, gateLane) / 60000)}${inLane}`
-          if (!recordStall(entry, { status: 'stalled', stallReason: gateHung ? hung : `gate failed after rebase${inLane}` })) continue
+          if (!recordStall(entry, { status: 'stalled', stallReason: gateHung ? hung : `gate failed after rebase${inLane}${gateWhy}` })) continue
           const file = writeStallReport(repo, entry, gateHung ? hung : `gate failed after rebase${inLane}`,
             gateHung
               ? `The gate step \`${gateFailed}\` ran past its limit (gateTimeoutMinutes) and was ended, with its whole process group. Its output so far is above, in the landing run log.`
-              : `The gate step \`${gateFailed}\` exited non-zero. Its output is above, in the landing run log.`,
+              : `The gate step \`${gateFailed}\` exited non-zero${gateWhy}. Its output is above, in the landing run log.`,
             [], false, [gateFailed])
           console.error(red(gateHung
             ? `\n  STALLED — the gate${multiLane(repo) ? ` of lane ${gateLane}` : ''} timed out after ${fmtMinutes(gateTimeoutMs(repo, gateLane) / 60000)} on ${entry.branch}: ${gateFailed}`
-            : `\n  STALLED — the gate${multiLane(repo) ? ` of lane ${gateLane}` : ''} failed on ${entry.branch} after rebasing.`))
+            : `\n  STALLED — the gate${multiLane(repo) ? ` of lane ${gateLane}` : ''} failed on ${entry.branch} after rebasing${gateWhy}.`))
           console.error(dim(gateHung
             ? '  The hung gate was ended and the landing lock is released when the run ends.'
             : '  This is the queue working: it passed on the old main and fails on the new one.'))
@@ -3548,13 +3795,15 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
           let why = null
           const setup = await ensureWorktreeSetup(repo, wt, lanes)
           if (!setup.ok) why = `worktree setup ${setup.timedOut ? 'timed out' : 'failed'}${multiLane(repo) ? ` in lane ${setup.lane}` : ''} on the new ${repo.mainBranch}: ${setup.failed}`
+          if (!why) await quietFor(repo, lanes, wt, entry.branch)
           gate: for (const name of lanes) {
             if (why) break
             const steps = reachOnly.includes(name) && repo.lanes[name].reach?.gate ? repo.lanes[name].reach.gate : gateStepsFor(repo, entry, name)
             for (const step of steps) {
               console.log(dim(`  gate${multiLane(repo) ? ` [${name}]` : ''} (${repo.mainBranch} moved): ${step}`))
-              if (!await runGate(step, wt, repo.lanes[name].gateEnv || {}, { timeoutMs: gateTimeoutMs(repo, name) })) {
-                why = `the gate${multiLane(repo) ? ` of lane ${name}` : ''} ${gateTimedOut ? 'timed out' : 'failed'} on the new ${repo.mainBranch}: ${step}`
+              const failed = await gateStep(repo, name, step, wt)
+              if (failed) {
+                why = `the gate${multiLane(repo) ? ` of lane ${name}` : ''} ${failed.hung ? 'timed out' : 'failed'} on the new ${repo.mainBranch}: ${step}${failed.why}`
                 break gate
               }
             }
@@ -3834,5 +4083,5 @@ if (!fn) { console.error(red(`local-merge-queue: unknown command "${cmd}"`)); cm
 // has; a run that ends with any entry stalled exits 2.
 const result = await fn(cfg, args)
 if (result && result.refused) process.exit(1)
-if (result && result.stalledOn) process.exit(2)
+if (result && (result.stalledOn || result.stopped)) process.exit(2)
 if (residueLeft) process.exit(3)             // landed, but a cleanup step left something behind (said in red above)
