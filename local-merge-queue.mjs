@@ -1985,13 +1985,15 @@ ${behind} If this branch should leave the queue instead, \`local-merge-queue deq
 //   4. Green: the entries land through the ordinary path, one after another, with
 //      their gate skipped, each checked against the tree the batch gated.
 //      Red, a conflict, or any error: nothing was pushed, the candidate is
-//      dropped, and the entries land one at a time, so the entry that fails is
-//      the one that stalls.
+//      dropped, and the batch is split in half. Each half is a batch of its own,
+//      and an entry left alone lands by itself, so the one that fails is the one
+//      that stalls. A candidate that went stale (`main` or an entry moved during
+//      its gate) was not red: the batch is built again whole, once.
 // `published` names the entries whose rebased tips were already pushed to origin when the
 // batch failed (a failure at the push of `main` or after the first publish), so that the
 // message can say the remote branches were rewritten.
 class BatchFailure extends Error {
-  constructor (message, published = []) { super(message); this.published = published }
+  constructor (message, published = [], { stale = false } = {}) { super(message); this.published = published; this.stale = stale }
 }
 
 // The lanes an entry carries as a batch sees them, `~` marking one it only reached. A one-lane
@@ -2037,7 +2039,8 @@ function batchBlocker (repo, e, tip) {
 // The entries a batch starting at `first` would hold, in queue order, or null. The array carries
 // `parts`, each entry's lanes as read now. Reads the queue and the branches, and writes nothing,
 // so a dry run can ask.
-function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGated, max }) {
+// `half` maps an entry of a batch that failed to the half it is in: a batch never reaches past it.
+function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGated, max, half = new Map() }) {
   if (first.status !== 'approved' || noBatch.has(first.branch) || preGated.has(first.branch)) return null
   const queued = new Map(q.entries.map(e => [`${e.repo}:${e.branch}`, e]))
   const sim = new Set(simulated)
@@ -2047,7 +2050,7 @@ function formBatch (cfg, repo, key, first, q, { simulated, held, noBatch, preGat
     const e = q.entries[i]
     if (e.repo !== key) continue
     if (e !== first) {
-      if (noBatch.has(e.branch) || preGated.has(e.branch)) break
+      if (noBatch.has(e.branch) || preGated.has(e.branch) || half.get(e.branch) !== half.get(first.branch)) break
       if (!eligible(cfg, e, key, { queued, simulated: sim, resuming: false, held, quiet: true })) break
     }
     if (batchBlocker(repo, e, repo.mainBranch)) break
@@ -2282,7 +2285,7 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   if (git(['rev-parse', 'HEAD'], bw) !== gated || git(['rev-parse', 'HEAD^{tree}'], bw) !== gatedTree) throw new BatchFailure('the gate moved the batch worktree off the candidate')
   if (!run('git fetch origin --prune', repo.checkout)) throw new BatchFailure('git fetch failed after the gate')
   const now = gitTry(['rev-parse', `origin/${repo.mainBranch}`], repo.checkout)
-  const stale = why => new BatchFailure(`${repo.mainBranch} moved while the candidate was gated, so the gate result is stale${why}`)
+  const stale = why => new BatchFailure(`${repo.mainBranch} moved while the candidate was gated, so the gate result is stale${why}`, [], { stale: true })
   if (!now.ok || git(['rev-parse', repo.mainBranch], repo.checkout) !== base) throw stale('')
   if (now.out !== base) {
     // `main` MOVED. The gate still vouches for what lands when the same entries, merged on the new
@@ -2301,12 +2304,12 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   for (const e of members) {
     const was = info.get(e.branch)
     const fresh = freshEntry(e)
-    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch was gated`)
+    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch was gated`, [], { stale: true })
     const sha = gitTry(['rev-parse', `refs/heads/${e.branch}`], repo.checkout)
     const remote = gitTry(['rev-parse', '--verify', '-q', `refs/remotes/origin/${e.branch}`], repo.checkout)
     const head = gitTry(['rev-parse', 'HEAD'], e.worktree)
     if (!sha.ok || sha.out !== was.branchSha || (remote.ok ? remote.out : '') !== was.remoteSha || !head.ok || head.out !== was.branchSha || gitTry(['status', '--porcelain'], e.worktree).out) {
-      throw new BatchFailure(`${e.branch} changed while the batch was gated, so the gate did not see what would land`)
+      throw new BatchFailure(`${e.branch} changed while the batch was gated, so the gate did not see what would land`, [], { stale: true })
     }
   }
 
@@ -2323,10 +2326,10 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   // network round trips, and an entry unapproved or dequeued in that time must not land.
   for (const e of members) {
     const fresh = freshEntry(e)
-    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch's tips were being published`, published)
+    if (!fresh || fresh.status !== 'approved') throw new BatchFailure(`${e.branch} was ${fresh ? 'unapproved' : 'dequeued'} while the batch's tips were being published`, published, { stale: true })
   }
   const push = gitTry(['push', 'origin', `${candidate}:refs/heads/${repo.mainBranch}`], repo.checkout)
-  if (!push.ok) throw new BatchFailure(`origin rejected the push of ${repo.mainBranch}, so nothing has landed: ${push.err}`, published)
+  if (!push.ok) throw new BatchFailure(`origin rejected the push of ${repo.mainBranch}, so nothing has landed: ${push.err}`, published, { stale: true })
 
   // ---- from here the batch has landed; nothing below may throw ----
   const ffm = gitTry(['merge', '--ff-only', candidate], repo.checkout)
@@ -3205,10 +3208,12 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
   let refused = false                  // `resume` found a stalled entry unready, or an entry belongs on another branch
   const targetOk = new Set()           // entries whose target this run has checked (see `targetProblem`)
   // Batched landing (see `runBatch`): in a dry run, the entries it would gate
-  // together; the entries a failed batch sent back to one-at-a-time landing; and
-  // the batches this run landed.
+  // together; the entries that land by themselves; the half each entry of a failed
+  // batch is in; and the batches this run landed.
   const preGated = new Map()
   const noBatch = new Set()
+  const half = new Map()
+  let rebuilt = false                  // a stale batch has been built again
   const batchesRun = []
   // Record a stall in the queue as it stands now. False when the entry was
   // dequeued during the run: nothing is written, and nothing is left to hold the line.
@@ -3271,7 +3276,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
 
       // BATCHED LANDING, WHEN ASKED FOR: gate several entries once, and land them in one push.
       if (batchOpt && !preGated.has(entry.branch) && !noBatch.has(entry.branch)) {
-        const members = formBatch(cfg, repo, key, entry, q2, { simulated, held, noBatch, preGated, max: batchOpt.max })
+        const members = formBatch(cfg, repo, key, entry, q2, { simulated, held, noBatch, preGated, max: batchOpt.max, half })
         if (members) {
           const names = members.map(e => e.branch)
           if (dryRun) {
@@ -3303,12 +3308,18 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
                 console.error(red(`  LANDING STOPPED: ${err.message}\n  Nothing has landed of ${names.join(', ')}; the entries stay approved.`))
                 return { landed, stopped: true }
               }
-              for (const e of members) noBatch.add(e.branch)
               console.log(red(`  BATCH FAILED: ${err instanceof BatchFailure ? err.message : `unexpected error: ${err.message}`}`))
               const rewrote = err.published?.length
                 ? ` The remote ${err.published.length === 1 ? 'branch' : 'branches'} of ${err.published.join(', ')} already carry ${err.published.length === 1 ? 'its' : 'their'} rebased ${err.published.length === 1 ? 'tip' : 'tips'}: origin's copy was rewritten (the same content; the next landing force-pushes it again with a lease).`
                 : ''
-              console.log(red(`  Nothing has landed and no entry's local branch moved.${rewrote} Falling back to landing ${names.join(', ')} one at a time.`))
+              const again = err.stale && !rebuilt
+              const halves = [names.slice(0, Math.ceil(names.length / 2)), names.slice(Math.ceil(names.length / 2))]
+              if (again) rebuilt = true
+              else for (const h of halves) for (const b of h) { half.set(b, h[0]); if (h.length === 1) noBatch.add(b) }
+              console.log(red(`  Nothing has landed and no entry's local branch moved.${rewrote} ${again
+                ? 'The batch is built and gated again on what is there now.'
+                : `Splitting it in half: ${halves.map(h => h.join(', ')).join('; then ')}.`}`))
+              continue
             }
           }
         }
