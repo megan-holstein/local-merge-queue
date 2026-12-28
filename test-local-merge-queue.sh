@@ -3891,6 +3891,28 @@ check "…after five gates: eight, four, the green pair that lands, the red pair
 check "…and the run says each split"                                                           '[[ "$out" == *"Splitting it in half: z1, z2, z3, z4; then z5, z6, z7, z8."*"Splitting it in half: z1, z2; then z3, z4."*"Splitting it in half: z3; then z4."* ]]'
 $LOCAL_MERGE_QUEUE dequeue z3 --repo n3 >/dev/null 2>&1; n3_land
 check "without the red one the rest land as one batch, one gate"                               '[[ $rc == 0 && "$(grep -c . "$ROOT/n3-gate.log")" == 1 && "$(r3_qinfo)" == "" ]] && r3_main_eq n3'
+
+echo
+echo "── a landing never pays twice · land and resume make the machine quiet themselves ──"
+r3_init n4
+cat > "$ROOT/n4-quiet.sh" <<'SH'
+echo "$1 $LOCAL_MERGE_QUEUE_LANDING $([ "$LOCAL_MERGE_QUEUE_PID" -gt 1 ] && echo pid)" >> "$ROOT/n4-gate.log"
+[ "$1" = end ] || [ ! -e "$ROOT/n4-taken" ]
+SH
+r3_config n4 "\"batch\": {\"max\": 8}, \"gate\": [\"$(r3_gate_step n4)\"], \"quiet\": { \"start\": \"bash $ROOT/n4-quiet.sh start\", \"end\": \"bash $ROOT/n4-quiet.sh end\" }"
+n4_log () { sed 's/gate-run.*/gate/' "$ROOT/n4-gate.log" | tr '\n' '|'; }
+r3_branch n4 q1 q1.txt=1; r3_branch n4 q2 q2.txt=1; r3_queue n4 q1 q2; touch "$ROOT/n4-taken"
+out=$($LOCAL_MERGE_QUEUE land n4 2>&1); rc=$?
+check "a machine somebody else holds: no gate, nothing landed, the entries as they were" '[[ $rc == 1 && "$(r3_gates n4)" == 0 && "$out" == *"no gate starts"* && "$(r3_qinfo)" == "q1:approved,q2:approved" && ! -e "$LOCAL_MERGE_QUEUE_STATE/locks/n4" ]]'
+rm "$ROOT/n4-taken"; : > "$ROOT/n4-gate.log"; $LOCAL_MERGE_QUEUE land n4 >/dev/null 2>&1
+check "a batch: start before the gate, end once after, both told what lands"            '[[ "$(n4_log)" == "start n4: q1, q2 pid|gate|end n4: q1, q2 pid|" && "$(r3_qinfo)" == "" ]]'
+r3_branch n4 q3 q3.txt=1; r3_queue n4 q3; touch "$ROOT/n4-fail"; $LOCAL_MERGE_QUEUE land n4 >/dev/null 2>&1; rm "$ROOT/n4-fail"
+: > "$ROOT/n4-gate.log"; $LOCAL_MERGE_QUEUE resume n4 >/dev/null 2>&1; rc=$?
+check "resume does the same, with no step by hand"                                      '[[ $rc == 0 && "$(n4_log)" == "start n4: q3 pid|gate|end n4: q3 pid|" ]]'
+r3_branch n4 q4 q4.txt=1; r3_queue n4 q4; : > "$ROOT/n4-gate.log"; r3_hold n4
+$LOCAL_MERGE_QUEUE land n4 >/dev/null 2>&1 & BG=$!
+r3_wait "$ROOT/n4-gate-started"; kill -TERM $BG; wait $BG 2>/dev/null; r3_unhold n4
+check "a run that is stopped gives the machine back"                                    '[[ "$(n4_log)" == *"|end n4: q4 pid|" ]]'
 # ONCE-END
 
 

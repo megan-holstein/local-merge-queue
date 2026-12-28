@@ -431,7 +431,7 @@ function batchFor (repo, args) {
 // Everything after this function reads `repo.lanes` and never the repo-level
 // keys, which is what makes a repo without `lanes` behave exactly as it did
 // before lanes existed.
-const LANE_KEYS = ['setupWhen', 'setup', 'gate', 'gateEnv', 'rerun', 'gateModifies', 'finalCheck', 'protectedPaths', 'deploy', 'reach']
+const LANE_KEYS = ['setupWhen', 'setup', 'gate', 'gateEnv', 'rerun', 'quiet', 'gateModifies', 'finalCheck', 'protectedPaths', 'deploy', 'reach']
 
 function loadLanes (key, repo) {
   if (repo.lanes === undefined) {
@@ -441,6 +441,7 @@ function loadLanes (key, repo) {
     repo.shared = []
     checkGateModifies(key, key, lane)
     checkRerun(key, key, lane)
+    checkQuiet(key, key, lane)
     return { [key]: finishLane(lane) }
   }
   if (!repo.lanes || typeof repo.lanes !== 'object' || Array.isArray(repo.lanes) || !Object.keys(repo.lanes).length) {
@@ -475,6 +476,7 @@ function loadLanes (key, repo) {
     checkReach(key, name, lanes[name])
     checkGateModifies(key, name, lanes[name])
     checkRerun(key, name, lanes[name])
+    checkQuiet(key, name, lanes[name])
   }
   return lanes
 }
@@ -517,6 +519,13 @@ function checkRerun (key, name, lane) {
   if (!r || typeof r !== 'object' || !command(r.failed) || !command(r.alone) || (r.max !== undefined && (!Number.isInteger(r.max) || r.max < 1))) {
     die(`repo "${key}": lane "${name}": "rerun" needs two commands, "failed" (names the suites that failed) and "alone" (runs one of them), and may have a "max" of 1 or more`)
   }
+}
+
+// `quiet`: how a run keeps the machine to itself while this lane's gate runs (see `quietFor`).
+function checkQuiet (key, name, lane) {
+  const q = lane.quiet
+  const command = v => typeof v === 'string' && v.trim()
+  if (q !== undefined && !(q && command(q.start) && command(q.end))) die(`repo "${key}": lane "${name}": "quiet" needs two commands, "start" and "end"`)
 }
 
 function finishLane (lane) {
@@ -1653,6 +1662,25 @@ function announceKnownRed (repo, { write = true } = {}) {
   }
 }
 
+// ─── the machine is quiet while a gate runs ───────────────────────────────────
+
+// A GATE BESIDE OTHER HEAVY WORK FAILS ON TIMING, and a session that had to set a hold by hand
+// before `resume` forgot it. So a lane's `quiet.start` runs before each of its gates, in `land` and
+// in `resume`: it makes the machine quiet, or exits non-zero when somebody else holds it, which ends
+// the run with nothing landed. It is told the run's pid and what is landing, and answers at once
+// when this run holds the machine already. `quiet.end` runs once, however the run ends.
+const quietEnds = new Set()
+async function quietFor (repo, laneNames, cwd, what) {
+  for (const q of laneNames.map(n => repo.lanes[n].quiet).filter(Boolean)) {
+    const env = { LOCAL_MERGE_QUEUE_PID: String(process.pid), LOCAL_MERGE_QUEUE_LANDING: `${repo.key}: ${what}` }
+    if (!quietEnds.has(q.end)) {
+      quietEnds.add(q.end)
+      onExit(() => spawnSync('bash', ['-lc', q.end], { cwd: repo.checkout, stdio: 'inherit', timeout: 60000, env: { ...process.env, ...env } }))
+    }
+    if (!await runGate(q.start, cwd, env)) die(`no gate starts, because the machine could not be made quiet (its reason is above). Nothing of ${what} has landed, and the entries keep their place.`)
+  }
+}
+
 // ─── a failed suite runs again, alone ─────────────────────────────────────────
 
 /**
@@ -2269,6 +2297,7 @@ async function runBatch (cfg, repo, key, members, { held, onBuilt }) {
   const setup = await ensureWorktreeSetup(repo, bw, union.run, { force: changed })
   if (!setup.ok) throw new BatchFailure(`worktree setup ${setup.timedOut ? `timed out after ${fmtMinutes(setup.timeoutMs / 60000)}` : 'failed'}${multiLane(repo) ? ` in lane ${setup.lane}` : ''}: ${setup.failed}`)
   writeJSON(batchMetaPath(repo), { lockfiles: hash })
+  await quietFor(repo, union.run, bw, names.join(', '))
   for (const name of union.run) {
     for (const step of gateStepsFor(repo, { reached: union.reached }, name)) {
       console.log(dim(`  gate: ${step}`))
@@ -3609,6 +3638,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
         let gateLane = null
         let gateHung = false
         let gateWhy = ''
+        await quietFor(repo, runLanes, wt, entry.branch)
         gate: for (const name of runLanes) {
           for (const step of gateStepsFor(repo, entry, name)) {
             console.log(dim(`  gate: ${step}`))
@@ -3765,6 +3795,7 @@ async function cmdLand (cfg, args, { resuming = false } = {}) {
           let why = null
           const setup = await ensureWorktreeSetup(repo, wt, lanes)
           if (!setup.ok) why = `worktree setup ${setup.timedOut ? 'timed out' : 'failed'}${multiLane(repo) ? ` in lane ${setup.lane}` : ''} on the new ${repo.mainBranch}: ${setup.failed}`
+          if (!why) await quietFor(repo, lanes, wt, entry.branch)
           gate: for (const name of lanes) {
             if (why) break
             const steps = reachOnly.includes(name) && repo.lanes[name].reach?.gate ? repo.lanes[name].reach.gate : gateStepsFor(repo, entry, name)

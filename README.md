@@ -461,6 +461,8 @@ and minutes added to a gate are paid on every single landing.
 - **A cleared failure is kept.** The queue writes it to `<state>/flakes.json`, with the output in `<state>/flakes/`, and with a `githubRepo` it comments the output on the open issue whose title begins with the suite's name, or files one. It names each as the run ends. A GitHub that does not answer costs the comment, not the landing.
 - **A suite on the `knownRedRefuse` list is cleared once in seven days.** Its second flake in that time stops the landing: a batch ends the run with `LANDING STOPPED` and exit 2, its entries still approved, and an entry landed alone stalls. The list is read from the primary checkout and from the gated tree together, and one that cannot be read clears nothing.
 
+**A run makes the machine quiet by itself, where the lane's `quiet` says how.** `"quiet": { "start": "…", "end": "…" }` names two commands, for a gate whose suites fail beside other heavy work. `start` runs before each of the lane's gates, in `land` and in `resume`, with `$LOCAL_MERGE_QUEUE_PID` and `$LOCAL_MERGE_QUEUE_LANDING` (what is landing). It sets whatever holds the other work back and waits until the machine is quiet; when this run already holds the machine it answers at once, and when somebody else does it exits non-zero, which ends the run with nothing landed and every entry in place. `end` runs once, however the run ends (only `SIGKILL` skips it), so it must give back only what the same pid took.
+
 The **final check** runs once, in the primary checkout, after the whole batch has landed, and under the landing lock, so a second `land` cannot fast-forward that checkout beneath it.
 It reports rather than gates, because each entry already passed the gate on its own
 content.
